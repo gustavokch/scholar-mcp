@@ -18,8 +18,21 @@ import httpx
 from curl_cffi import CurlError
 
 from scholar_mcp.config import Settings
+from scholar_mcp.utils.cf_solver import (
+    CLEARANCE_IMPERSONATE,
+    SOLVE_MAX_WAIT_S,
+    SOLVE_MIN_BUDGET_S,
+    CloudflareSolver,
+    is_cloudflare_challenge,
+)
 from scholar_mcp.utils.ctxstate import ContextScoped
-from scholar_mcp.utils.impersonate import IDENTITIES, REFUSAL_STATUSES, fetch_as, is_refusal
+from scholar_mcp.utils.impersonate import (
+    IDENTITIES,
+    REFUSAL_STATUSES,
+    Identity,
+    fetch_as,
+    is_refusal,
+)
 from scholar_mcp.utils.rate_limit import AsyncRateLimiter
 
 logger = logging.getLogger(__name__)
@@ -377,6 +390,9 @@ class AsyncHttpClient:
             headers={
                 "User-Agent": f"ScholarMCP/1.0.0 (mailto:{self.settings.pubmed_email or 'scholar-mcp@example.com'})"
             },
+        )
+        self.cf_solver: CloudflareSolver | None = (
+            CloudflareSolver(self.settings.cf_solver_path) if self.settings.cf_solver_path else None
         )
 
     def _limiter_for_url(self, url: str) -> AsyncRateLimiter:
@@ -955,41 +971,99 @@ class AsyncHttpClient:
     ) -> httpx.Response | None:
         """Try ``url`` as each identity after the ladder ended refused.
 
-        Returns the first answer that is not a refusal, settled like a ladder
-        response. Otherwise returns ``original`` and leaves ``last_failure`` as
-        the ladder set it.
+        When the identities met a Cloudflare challenge and a solver is
+        configured, one more attempt reuses the clearance it produces. Returns
+        the first answer that is not a refusal, settled like a ladder response.
+        Otherwise returns ``original`` and leaves ``last_failure`` as the
+        ladder set it.
         """
         log_url = redact_url(url)
         limiter = self._limiter_for_url(url)
         attempt_timeout = float(
             self.settings.request_timeout if request_timeout is None else request_timeout
         )
+        challenged = False
         for identity in IDENTITIES:
-            await limiter.acquire()
-            timeout = self._curl_timeout(attempt_timeout, deadline)
-            if timeout is None:
-                logger.info("HTTP GET %s: no budget left to try as %s", log_url, identity.name)
-                break
-            try:
-                resp = await fetch_as(identity, url, headers, timeout)
-            except CurlError as exc:
-                logger.info("HTTP GET %s as %s raised %s: %s", log_url, identity.name, type(exc).__name__, exc)
+            resp = await self._attempt_as(
+                identity, url, headers, limiter, attempt_timeout, deadline, log_url
+            )
+            if resp is None:
                 continue
-            except Exception as exc:
-                logger.warning(
-                    "HTTP GET %s as %s raised unexpected exception: %s",
-                    log_url,
-                    identity.name,
-                    exc,
-                    exc_info=True,
-                )
-                continue
-            if is_refusal(resp):
-                logger.info("HTTP GET %s as %s refused with status %d", log_url, identity.name, resp.status_code)
-                continue
-            logger.info("HTTP GET %s as %s answered with status %d", log_url, identity.name, resp.status_code)
-            return self._settle(resp, f"{log_url} (as {identity.name})", ok_statuses, quiet_statuses)
+            if not is_refusal(resp):
+                return self._settle(resp, f"{log_url} (as {identity.name})", ok_statuses, quiet_statuses)
+            challenged = challenged or is_cloudflare_challenge(resp)
+        if challenged and self.cf_solver is not None:
+            resp = await self._attempt_with_clearance(
+                self.cf_solver, url, headers, limiter, attempt_timeout, deadline, log_url
+            )
+            if resp is not None and not is_refusal(resp):
+                return self._settle(resp, f"{log_url} (as cf-clearance)", ok_statuses, quiet_statuses)
         return original
+
+    async def _attempt_as(
+        self,
+        identity: Identity,
+        url: str,
+        headers: dict[str, str] | None,
+        limiter: AsyncRateLimiter,
+        attempt_timeout: float,
+        deadline: float | None,
+        log_url: str,
+    ) -> httpx.Response | None:
+        """One fallback request as ``identity``; None when it raised or no budget is left."""
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        await limiter.acquire()
+        timeout = self._curl_timeout(attempt_timeout, deadline)
+        if timeout is None:
+            logger.info("HTTP GET %s: no budget left to try as %s", log_url, identity.name)
+            return None
+        try:
+            resp = await fetch_as(identity, url, headers, timeout)
+        except CurlError as exc:
+            logger.info("HTTP GET %s as %s raised %s: %s", log_url, identity.name, type(exc).__name__, exc)
+            return None
+        except Exception as exc:
+            logger.warning(
+                "HTTP GET %s as %s raised unexpected exception: %s",
+                log_url,
+                identity.name,
+                exc,
+                exc_info=True,
+            )
+            return None
+        logger.info("HTTP GET %s as %s answered with status %d", log_url, identity.name, resp.status_code)
+        return resp
+
+    async def _attempt_with_clearance(
+        self,
+        solver: CloudflareSolver,
+        url: str,
+        headers: dict[str, str] | None,
+        limiter: AsyncRateLimiter,
+        attempt_timeout: float,
+        deadline: float | None,
+        log_url: str,
+    ) -> httpx.Response | None:
+        """Solve ``url``'s Cloudflare challenge, then request it again with the clearance."""
+        wait_s = SOLVE_MAX_WAIT_S
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < SOLVE_MIN_BUDGET_S:
+                logger.info("HTTP GET %s: %.1fs left, too little to solve its challenge", log_url, remaining)
+                return None
+            wait_s = min(wait_s, remaining)
+        clearance = await solver.clearance(url, wait_s)
+        if clearance is None:
+            return None
+        # The clearance's headers win: its cookie is valid only alongside them.
+        sent = dict(clearance.headers)
+        taken = {name.lower() for name in sent}
+        sent.update((k, v) for k, v in (headers or {}).items() if k.lower() not in taken)
+        identity = Identity(
+            "cf-clearance", impersonate=CLEARANCE_IMPERSONATE, user_agent=clearance.user_agent
+        )
+        return await self._attempt_as(identity, url, sent, limiter, attempt_timeout, deadline, log_url)
 
     async def get_bytes(
         self,

@@ -13,6 +13,7 @@ from curl_cffi import CurlError
 
 from scholar_mcp.config import Settings
 from scholar_mcp.utils import http as http_mod
+from scholar_mcp.utils.cf_solver import CLEARANCE_IMPERSONATE, Clearance
 from scholar_mcp.utils.http import AsyncHttpClient
 
 URL = "https://publisher.example/paper.pdf"
@@ -179,3 +180,55 @@ async def test_caller_headers_and_params_reach_identities(client, identities):
 
     assert fake.calls[0]["url"] == f"{URL}?download=1"
     assert fake.calls[0]["headers"]["Referer"] == "https://r.example/"
+
+
+CF_PAGE = httpx.Response(403, html="<html><title>Just a moment...</title></html>")
+CLEARANCE = Clearance("UA-1", (("cookie", "cf_clearance=abc"), ("accept", "*/*")))
+
+
+class FakeSolver:
+    def __init__(self, clearance):
+        self.result = clearance
+        self.calls = []
+
+    async def clearance(self, url, wait_s):
+        self.calls.append((url, wait_s))
+        return self.result
+
+
+@respx.mock
+async def test_cloudflare_refusal_uses_solver_clearance(client, identities):
+    respx.get(URL).mock(return_value=CF_PAGE)
+    fake = identities(default=CF_PAGE, **{"cf-clearance": _pdf()})
+    client.cf_solver = solver = FakeSolver(CLEARANCE)
+
+    assert await client.get_bytes(URL, headers={"Referer": "https://r.example/"}, bot_fallback=True) == PDF
+
+    assert fake.tried == ["safari", "slackbot", "imessage", "cf-clearance"]
+    reuse = fake.calls[-1]
+    assert reuse["identity"].impersonate == CLEARANCE_IMPERSONATE
+    assert reuse["identity"].user_agent == "UA-1"
+    assert reuse["headers"]["cookie"] == "cf_clearance=abc"
+    assert reuse["headers"]["Referer"] == "https://r.example/"
+    assert solver.calls == [(URL, 20.0)]
+
+
+@respx.mock
+async def test_solver_skipped_without_cloudflare_evidence(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    identities(**{"cf-clearance": _pdf()})
+    client.cf_solver = solver = FakeSolver(CLEARANCE)
+
+    assert await client.get(URL, bot_fallback=True) is None
+    assert solver.calls == []
+
+
+@respx.mock
+async def test_solver_skipped_when_budget_is_short(client, identities):
+    respx.get(URL).mock(return_value=CF_PAGE)
+    identities(default=CF_PAGE, **{"cf-clearance": _pdf()})
+    client.cf_solver = solver = FakeSolver(CLEARANCE)
+
+    assert await client.get(URL, deadline=time.monotonic() + 3, bot_fallback=True) is None
+    assert solver.calls == []
+    assert client.last_failure.status == 403
