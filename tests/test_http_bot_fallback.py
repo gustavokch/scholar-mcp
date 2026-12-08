@@ -4,6 +4,7 @@ The identities are faked at ``scholar_mcp.utils.http.fetch_as``; the httpx
 ladder in front of them is served by respx.
 """
 
+import math
 import time
 
 import httpx
@@ -153,12 +154,21 @@ CLEARANCE = Clearance("UA-1", (("cookie", "cf_clearance=abc"), ("accept", "*/*")
 
 
 class FakeSolver:
-    def __init__(self, clearance):
-        self.result = clearance
-        self.calls = []
+    """Plays CloudflareSolver, asking ``admit`` for the host's turn where the real one launches."""
 
-    async def clearance(self, url, wait_s, *, log_url, deadline=None):
+    def __init__(self, clearance, before_launch=None):
+        self.result = clearance
+        self.before_launch = before_launch
+        self.calls = []
+        self.launched = 0
+
+    async def clearance(self, url, wait_s, *, log_url, deadline=None, admit=None):
         self.calls.append((url, wait_s))
+        if self.before_launch is not None:
+            self.before_launch()
+        if admit is not None and not await admit(math.inf):
+            return None
+        self.launched += 1
         return self.result
 
 
@@ -187,17 +197,6 @@ async def test_solver_skipped_without_cloudflare_evidence(client, identities):
 
     assert await client.get(URL, bot_fallback=True) is None
     assert solver.calls == []
-
-
-@respx.mock
-async def test_solver_skipped_when_budget_is_short(client, identities):
-    respx.get(URL).mock(return_value=CF_PAGE)
-    identities(default=CF_PAGE, **{"cf-clearance": _pdf()})
-    client.cf_solver = solver = FakeSolver(CLEARANCE)
-
-    assert await client.get(URL, deadline=time.monotonic() + 3, bot_fallback=True) is None
-    assert solver.calls == []
-    assert client.last_failure.status == 403
 
 
 @respx.mock
@@ -244,3 +243,56 @@ async def test_identities_skipped_when_host_is_throttled_past_deadline(client, i
 
 async def test_no_curl_attempt_with_under_a_millisecond_left(client):
     assert client._curl_timeout(30.0, time.monotonic() + 0.0005) is None
+
+
+@respx.mock
+async def test_identities_skipped_when_queued_siblings_push_the_turn_past_the_deadline(
+    client, identities
+):
+    def refuse_while_siblings_queue(request):
+        limiter = client._limiter_for_url(URL)
+        for _ in range(3):  # siblings' reservations, 0.2 s apart at this host's rate
+            limiter._reserve(1.0)
+        return httpx.Response(403)
+
+    respx.get(URL).mock(side_effect=refuse_while_siblings_queue)
+    fake = identities(safari=_pdf())
+
+    started = time.monotonic()
+    assert await client.get(URL, deadline=started + 0.5, bot_fallback=True) is None
+
+    assert time.monotonic() - started < 0.5
+    assert fake.calls == []
+    assert client.last_failure.status == 403
+
+
+@respx.mock
+async def test_identities_skipped_when_a_sibling_short_circuits_the_host(client, identities):
+    def refuse_while_a_sibling_is_told_to_wait(request):
+        client._mark_rate_limited("publisher.example", 600.0, 429)
+        return httpx.Response(403)
+
+    respx.get(URL).mock(side_effect=refuse_while_a_sibling_is_told_to_wait)
+    fake = identities(safari=_pdf())
+
+    assert await client.get(URL, bot_fallback=True) is None
+
+    assert fake.calls == []
+    assert client.last_failure.status == 403
+
+
+@respx.mock
+async def test_solver_not_launched_once_a_sibling_short_circuits_the_host(client, identities):
+    respx.get(URL).mock(return_value=CF_PAGE)
+    fake = identities(default=CF_PAGE, **{"cf-clearance": _pdf()})
+    client.cf_solver = solver = FakeSolver(
+        CLEARANCE,
+        before_launch=lambda: client._mark_rate_limited("publisher.example", 600.0, 429),
+    )
+
+    assert await client.get(URL, bot_fallback=True) is None
+
+    assert solver.calls == [(URL, 20.0)]
+    assert solver.launched == 0
+    assert "cf-clearance" not in fake.tried
+    assert client.last_failure.status == 403

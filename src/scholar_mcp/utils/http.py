@@ -21,7 +21,6 @@ from scholar_mcp.config import Settings
 from scholar_mcp.utils.cf_solver import (
     CLEARANCE_IMPERSONATE,
     SOLVE_MAX_WAIT_S,
-    SOLVE_MIN_BUDGET_S,
     CloudflareSolver,
     is_cloudflare_challenge,
 )
@@ -960,18 +959,27 @@ class AsyncHttpClient:
         connect = min(float(self.settings.connect_timeout_s), total)
         return connect, total - connect
 
-    @staticmethod
-    async def _take_turn(limiter: AsyncRateLimiter, deadline: float | None) -> bool:
-        """Acquire ``limiter`` for one fallback request; False when the wait would outlast ``deadline``.
+    async def _take_turn(
+        self, url: str, limiter: AsyncRateLimiter, latest: float | None, log_url: str, what: str
+    ) -> bool:
+        """Acquire ``limiter`` for one fallback request to ``url``; False, logged, when declined.
 
-        Costed like the ladder's retry gate: the fallback follows a request
-        that just spent a token, so ``_limiter_spacing`` is what the next
-        ``acquire`` will take, and declining before it commits no token.
+        Declined, with nothing claimed, when the turn would start at or after
+        ``latest``, or while the host is short-circuited by a long Retry-After:
+        a sibling may install one after this call's ladder checked, or while
+        this turn waits.
         """
-        if deadline is not None and time.monotonic() + _limiter_spacing(limiter) >= deadline:
-            return False
-        await limiter.acquire()
-        return True
+        host_key = _host_key(urllib.parse.urlparse(url).hostname)
+        if self._rate_limited_status(host_key) is not None:
+            reason = "its host is rate-limited"
+        elif not await limiter.acquire_before(math.inf if latest is None else latest):
+            reason = "no budget left"
+        elif self._rate_limited_status(host_key) is not None:
+            reason = "its host is rate-limited"
+        else:
+            return True
+        logger.info("HTTP GET %s: not %s: %s", log_url, what, reason)
+        return False
 
     def _back_off(self, url: str, limiter: AsyncRateLimiter, resp: httpx.Response) -> None:
         """Hold ``url``'s host back after a fallback 429, as the ladder would; nothing retries it."""
@@ -1034,16 +1042,15 @@ class AsyncHttpClient:
         deadline: float | None,
         log_url: str,
     ) -> httpx.Response | None:
-        """One fallback request as ``identity``; None when it raised or no budget is left.
+        """One fallback request as ``identity``; None when it raised or was never sent (no turn or budget).
 
         A 429 backs the host off before it is returned.
         """
-        if not await self._take_turn(limiter, deadline):
-            logger.info("HTTP GET %s: no budget left to try as %s", log_url, identity.name)
+        if not await self._take_turn(url, limiter, deadline, log_url, f"trying as {identity.name}"):
             return None
         timeout = self._curl_timeout(attempt_timeout, deadline)
         if timeout is None:
-            logger.info("HTTP GET %s: no budget left to try as %s", log_url, identity.name)
+            logger.info("HTTP GET %s: not trying as %s: no budget left", log_url, identity.name)
             return None
         try:
             resp = await fetch_as(identity, url, headers, timeout)
@@ -1076,17 +1083,16 @@ class AsyncHttpClient:
     ) -> httpx.Response | None:
         """Solve ``url``'s Cloudflare challenge, then request it again with the clearance.
 
-        The solver's own requests reach the host, so they take a limiter turn too.
+        The solver's own requests reach the host, so its launch takes a limiter
+        turn too, asked for by the solver once it holds a slot.
         """
-        if not await self._take_turn(limiter, deadline):
-            logger.info("HTTP GET %s: no budget left to solve its challenge", log_url)
-            return None
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining < SOLVE_MIN_BUDGET_S:
-                logger.info("HTTP GET %s: %.1fs left, too little to solve its challenge", log_url, remaining)
-                return None
-        clearance = await solver.clearance(url, SOLVE_MAX_WAIT_S, log_url=log_url, deadline=deadline)
+
+        async def admit(latest: float) -> bool:
+            return await self._take_turn(url, limiter, latest, log_url, "solving its challenge")
+
+        clearance = await solver.clearance(
+            url, SOLVE_MAX_WAIT_S, log_url=log_url, deadline=deadline, admit=admit
+        )
         if clearance is None:
             return None
         # The clearance's headers win: its cookie is valid only alongside them.

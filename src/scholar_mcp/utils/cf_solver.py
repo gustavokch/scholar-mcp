@@ -17,7 +17,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -38,6 +40,17 @@ KILL_GRACE_S = 5.0
 
 # A challenge page states itself in its <head>; the cap keeps a large error page cheap.
 _SAMPLE_BYTES = 65536
+
+# The one stderr line logged, and only its numbers: the solver's other
+# diagnostics quote cut-off prefixes of the URL, which may carry a token.
+_SUMMARY = re.compile(rb"^summary HTTP (\d{3}) after (\d+) ms", re.MULTILINE)
+
+
+def _summary(stderr: bytes) -> str:
+    match = _SUMMARY.search(stderr)
+    if match is None:
+        return "no summary"
+    return f"HTTP {match[1].decode()} after {match[2].decode()} ms"
 
 
 @dataclass(frozen=True)
@@ -68,33 +81,46 @@ class CloudflareSolver:
         self._slots = asyncio.Semaphore(max_concurrent)
 
     async def clearance(
-        self, url: str, wait_s: float, *, log_url: str, deadline: float | None = None
+        self,
+        url: str,
+        wait_s: float,
+        *,
+        log_url: str,
+        deadline: float | None = None,
+        admit: Callable[[float], Awaitable[bool]] | None = None,
     ) -> Clearance | None:
-        """Solve ``url``'s challenge; None when the solver fails, hangs or prints nothing.
+        """Solve ``url``'s challenge; None when the solver fails, hangs, prints nothing or is skipped.
 
         The whole call, the wait for a free slot included, ends after ``wait_s``
         plus ``KILL_GRACE_S``, or at ``deadline`` (a ``time.monotonic()`` value)
-        when that comes first; a solver still running then is killed. Logs show
-        ``log_url`` in place of ``url``, which may carry a token.
+        when that comes first; a solver still running then is killed. A solve
+        that cannot have ``SOLVE_MIN_BUDGET_S`` of that is never launched.
+        ``admit(latest)`` is awaited in the slot, right before launch, and its
+        False skips the solve; ``latest`` is the last moment a launch still
+        leaves the floor. Logs show ``log_url`` in place of ``url``, which may
+        carry a token.
         """
         if urlsplit(url).scheme not in ("http", "https"):
             return None
-        budget = wait_s + KILL_GRACE_S
+        now = time.monotonic()
+        ends = now + wait_s + KILL_GRACE_S
         if deadline is not None:
-            budget = min(budget, deadline - time.monotonic())
+            ends = min(ends, deadline)
+        budget = ends - now
+        if budget < SOLVE_MIN_BUDGET_S:
+            logger.info("cf-solve for %s skipped: %.1fs left", log_url, budget)
+            return None
         try:
-            ran = await asyncio.wait_for(self._run(url, wait_s, budget, log_url), budget)
+            ran = await asyncio.wait_for(self._run(url, wait_s, ends, log_url, admit), budget)
         except asyncio.TimeoutError:
             logger.info("cf-solve for %s gave no answer within %.1fs and was stopped", log_url, budget)
             return None
         if ran is None:
             return None
         returncode, stdout, stderr = ran
-        # The solver may echo its URL.
-        report = stderr.decode(errors="replace").replace(url, log_url)
-        summary = next((line for line in report.splitlines() if line.startswith("summary HTTP")), "")
+        summary = _summary(stderr)
         if returncode != 0:
-            logger.info("cf-solve for %s exited %d: %s", log_url, returncode, summary or report[-300:])
+            logger.info("cf-solve for %s exited %d (%s)", log_url, returncode, summary)
             return None
         user_agent = ""
         headers: list[tuple[str, str]] = []
@@ -107,22 +133,26 @@ class CloudflareSolver:
             else:
                 headers.append((name, value))
         if not user_agent or not headers:
-            logger.info("cf-solve for %s printed no clearance: %s", log_url, summary)
+            logger.info("cf-solve for %s printed no clearance (%s)", log_url, summary)
             return None
         logger.info("cf-solve for %s: %s", log_url, summary)
         return Clearance(user_agent, tuple(headers))
 
     async def _run(
-        self, url: str, wait_s: float, budget: float, log_url: str
+        self,
+        url: str,
+        wait_s: float,
+        ends: float,
+        log_url: str,
+        admit: Callable[[float], Awaitable[bool]] | None,
     ) -> tuple[int, bytes, bytes] | None:
-        """One solve in a free slot: (exit status, stdout, stderr), or None when it never ran."""
-        started = time.monotonic()
-        # Only a caller that had to wait re-checks the floor: one that took a
-        # free slot spent nothing of the budget the client already checked.
-        queued = self._slots.locked()
+        """One solve in a free slot that ends by ``ends``: (exit status, stdout, stderr), or None when it never ran."""
         async with self._slots:
-            left = budget - (time.monotonic() - started)
-            if queued and left < SOLVE_MIN_BUDGET_S:
+            # The launch, not the wait for a slot, is what reaches the host.
+            if admit is not None and not await admit(ends - SOLVE_MIN_BUDGET_S):
+                return None
+            left = ends - time.monotonic()
+            if left < SOLVE_MIN_BUDGET_S:
                 logger.info("cf-solve for %s skipped: %.1fs left after waiting for a slot", log_url, left)
                 return None
             try:

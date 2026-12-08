@@ -13,7 +13,11 @@ import httpx
 import pytest
 
 from scholar_mcp.utils import cf_solver
-from scholar_mcp.utils.cf_solver import Clearance, CloudflareSolver, is_cloudflare_challenge
+from scholar_mcp.utils.cf_solver import (
+    Clearance,
+    CloudflareSolver,
+    is_cloudflare_challenge,
+)
 from scholar_mcp.utils.http import redact_url
 
 URL = "https://www.nejm.org/doi/pdf/10.1056/NEJMoa2034577"
@@ -66,6 +70,7 @@ async def test_clearance_none_when_binary_missing(tmp_path):
 
 async def test_clearance_kills_hung_solver(tmp_path, monkeypatch):
     monkeypatch.setattr(cf_solver, "KILL_GRACE_S", 0.5)
+    monkeypatch.setattr(cf_solver, "SOLVE_MIN_BUDGET_S", 0.2)
     pid_file = tmp_path / "pid"
     solver = _solver(
         tmp_path,
@@ -114,7 +119,8 @@ async def test_clearance_refuses_non_http_url(tmp_path):
     assert not ran.exists()
 
 
-async def test_clearance_stopped_at_deadline(tmp_path):
+async def test_clearance_stopped_at_deadline(tmp_path, monkeypatch):
+    monkeypatch.setattr(cf_solver, "SOLVE_MIN_BUDGET_S", 0.2)
     pid_file = tmp_path / "pid"
     solver = _solver(
         tmp_path,
@@ -132,7 +138,8 @@ async def test_clearance_stopped_at_deadline(tmp_path):
         os.kill(int(pid_file.read_text()), 0)
 
 
-async def test_queued_clearance_gives_up_at_deadline_without_launching(tmp_path):
+async def test_queued_clearance_gives_up_at_deadline_without_launching(tmp_path, monkeypatch):
+    monkeypatch.setattr(cf_solver, "SOLVE_MIN_BUDGET_S", 0.2)
     launches = tmp_path / "launches"
     solver = _solver(
         tmp_path,
@@ -158,9 +165,54 @@ async def test_queued_clearance_gives_up_at_deadline_without_launching(tmp_path)
         await holder
 
 
-async def test_logs_show_log_url_never_the_token(tmp_path, caplog):
-    secret_url = "https://pdf.example/a.pdf?token=s3cret"
-    solver = _solver(tmp_path, 'print("failed on " + sys.argv[1], file=sys.stderr); sys.exit(1)')
+async def test_clearance_not_launched_without_min_budget(tmp_path):
+    ran = tmp_path / "ran"
+    solver = _solver(tmp_path, f"open({str(ran)!r}, 'w').close()")
+
+    deadline = time.monotonic() + cf_solver.SOLVE_MIN_BUDGET_S - 1
+    assert await solver.clearance(URL, wait_s=20, log_url=URL, deadline=deadline) is None
+
+    assert not ran.exists()
+
+
+async def test_admit_is_asked_once_a_slot_frees_and_can_refuse_the_launch(tmp_path):
+    launches = tmp_path / "launches"
+    solver = _solver(
+        tmp_path,
+        f"""
+        open({str(launches)!r}, "a").write("x")
+        time.sleep(0.6)
+        """,
+        max_concurrent=1,
+    )
+    holder = asyncio.create_task(solver.clearance(URL, wait_s=30, log_url=URL))
+    for _ in range(100):
+        if launches.exists():
+            break
+        await asyncio.sleep(0.05)
+    asked = []
+
+    async def refuse(latest):
+        asked.append((time.monotonic(), latest))
+        return False
+
+    started = time.monotonic()
+    deadline = started + 10
+    assert await solver.clearance(URL, wait_s=20, log_url=URL, deadline=deadline, admit=refuse) is None
+    await holder
+
+    ((asked_at, latest),) = asked
+    assert asked_at - started >= 0.4
+    assert latest <= deadline - cf_solver.SOLVE_MIN_BUDGET_S
+    assert launches.read_text() == "x"
+
+
+async def test_logs_never_show_the_token(tmp_path, caplog):
+    secret_url = "https://pdf.example/a.pdf?token=s3cret&pad=" + "x" * 100
+    # The solver's diagnostics quote a cut-off prefix of the URL.
+    solver = _solver(
+        tmp_path, 'print("navigating to " + sys.argv[1][:80], file=sys.stderr); sys.exit(1)'
+    )
     caplog.set_level(logging.INFO, logger="scholar_mcp.utils.cf_solver")
 
     assert await solver.clearance(secret_url, wait_s=5, log_url=redact_url(secret_url)) is None

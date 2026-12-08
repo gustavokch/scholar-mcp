@@ -129,6 +129,21 @@ def test_throttle_from_another_thread_is_observed():
     assert time.monotonic() - start >= 0.25
 
 
+async def test_acquire_before_declines_a_late_slot_without_claiming_it():
+    limiter = AsyncRateLimiter(rate_per_sec=5.0)  # 0.2s per token, burst 1
+    siblings = [asyncio.create_task(limiter.acquire()) for _ in range(3)]
+    await asyncio.sleep(0)  # each reserves its slot: now, +0.2s, +0.4s
+    started = time.monotonic()
+
+    assert not await limiter.acquire_before(started + 0.5)
+    assert time.monotonic() - started < 0.05
+
+    assert await limiter.acquire_before(started + 1.0)
+    # The +0.6s slot: the declined call left it unclaimed.
+    assert time.monotonic() - started < 0.75
+    await asyncio.gather(*siblings)
+
+
 async def test_is_throttled_reflects_limiter_state():
     AsyncHttpClient.reset_limiters()
     client = AsyncHttpClient(Settings.load())
