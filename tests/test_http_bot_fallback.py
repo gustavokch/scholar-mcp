@@ -157,7 +157,7 @@ class FakeSolver:
         self.result = clearance
         self.calls = []
 
-    async def clearance(self, url, wait_s):
+    async def clearance(self, url, wait_s, *, log_url, deadline=None):
         self.calls.append((url, wait_s))
         return self.result
 
@@ -198,3 +198,49 @@ async def test_solver_skipped_when_budget_is_short(client, identities):
     assert await client.get(URL, deadline=time.monotonic() + 3, bot_fallback=True) is None
     assert solver.calls == []
     assert client.last_failure.status == 403
+
+
+@respx.mock
+async def test_cloudflare_503_challenge_moves_to_next_identity(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    fake = identities(
+        safari=httpx.Response(503, headers={"cf-mitigated": "challenge"}), slackbot=_pdf()
+    )
+
+    assert await client.get_bytes(URL, bot_fallback=True) == PDF
+    assert fake.tried == ["safari", "slackbot"]
+
+
+@pytest.mark.parametrize("retry_after", [None, "120"], ids=["no-header", "beyond-max"])
+@respx.mock
+async def test_identity_429_ends_fallback_and_backs_host_off(client, identities, retry_after):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    fake = identities(safari=httpx.Response(429, headers=headers), slackbot=_pdf())
+
+    assert await client.get(URL, bot_fallback=True) is None
+
+    assert fake.tried == ["safari"]
+    assert client.last_failure.status == 429
+    assert client.is_throttled("publisher.example")
+
+
+@respx.mock
+async def test_identities_skipped_when_host_is_throttled_past_deadline(client, identities):
+    def refuse_while_a_sibling_throttles(request):
+        client._limiter_for_url(URL).throttle(5.0)
+        return httpx.Response(403)
+
+    respx.get(URL).mock(side_effect=refuse_while_a_sibling_throttles)
+    fake = identities(safari=_pdf())
+
+    started = time.monotonic()
+    assert await client.get(URL, deadline=started + 1, bot_fallback=True) is None
+
+    assert time.monotonic() - started < 1
+    assert fake.calls == []
+    assert client.last_failure.status == 403
+
+
+async def test_no_curl_attempt_with_under_a_millisecond_left(client):
+    assert client._curl_timeout(30.0, time.monotonic() + 0.0005) is None

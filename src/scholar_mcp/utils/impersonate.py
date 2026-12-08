@@ -15,6 +15,8 @@ from dataclasses import dataclass
 import httpx
 from curl_cffi.requests import AsyncSession
 
+from scholar_mcp.utils.cf_solver import is_cloudflare_challenge
+
 # 202 and 405 are AWS WAF's challenge and CAPTCHA.
 REFUSAL_STATUSES = frozenset({202, 401, 403, 405})
 
@@ -23,6 +25,9 @@ BOT_CHECK_MARKERS = (b'id="anubis_version"', b'id="sec-if-cpt-container"')
 
 # curl has already decoded the body; keeping these would make httpx decode it again.
 _DROPPED_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+
+# curl counts timeouts in whole milliseconds and reads 0 as no limit at all.
+CURL_MIN_TIMEOUT_S = 0.001
 
 # Silverchair hosts (AAP, OUP, JAMA) bounce a cookieless visit through an
 # autologin check that appends this to the query, so the page answers the wrong query.
@@ -51,8 +56,8 @@ IDENTITIES = (
 
 
 def is_refusal(resp: httpx.Response) -> bool:
-    """True for a refusal status, or for a 200 HTML page that is a bot check."""
-    if resp.status_code in REFUSAL_STATUSES:
+    """True for a refusal status, a Cloudflare challenge, or a 200 HTML page that is a bot check."""
+    if resp.status_code in REFUSAL_STATUSES or is_cloudflare_challenge(resp):
         return True
     if resp.status_code != 200:
         return False
@@ -74,7 +79,8 @@ async def fetch_as(
     the caller; the caller's other headers are sent as given. ``timeout`` is
     curl's (connect, read) pair, whose sum caps the whole call. A redirect
     that lands on a Silverchair autologin URL is followed by one more request
-    for ``url`` in the same session, which now carries the check's cookies.
+    for ``url`` in the same session, which now carries the check's cookies,
+    unless the landing answered 429.
     Raises ``curl_cffi.CurlError`` on a transport failure.
     """
     sent = {k: v for k, v in (headers or {}).items() if k.lower() != "user-agent"}
@@ -84,7 +90,12 @@ async def fetch_as(
     async with AsyncSession(impersonate=identity.impersonate) as session:
         r = await session.get(url, headers=sent, timeout=timeout, allow_redirects=True)
         left = sum(timeout) - (time.monotonic() - started)
-        if _AUTOLOGIN_MARK in r.url and _AUTOLOGIN_MARK not in url and left > 0:
+        if (
+            _AUTOLOGIN_MARK in r.url
+            and _AUTOLOGIN_MARK not in url
+            and r.status_code != 429
+            and left >= CURL_MIN_TIMEOUT_S
+        ):
             connect = min(timeout[0], left)
             r = await session.get(
                 url, headers=sent, timeout=(connect, left - connect), allow_redirects=True

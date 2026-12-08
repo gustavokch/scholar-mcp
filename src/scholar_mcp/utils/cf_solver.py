@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -66,40 +67,34 @@ class CloudflareSolver:
         self.binary = binary
         self._slots = asyncio.Semaphore(max_concurrent)
 
-    async def clearance(self, url: str, wait_s: float) -> Clearance | None:
-        """Solve ``url``'s challenge; None when the solver fails, hangs or prints nothing."""
+    async def clearance(
+        self, url: str, wait_s: float, *, log_url: str, deadline: float | None = None
+    ) -> Clearance | None:
+        """Solve ``url``'s challenge; None when the solver fails, hangs or prints nothing.
+
+        The whole call, the wait for a free slot included, ends after ``wait_s``
+        plus ``KILL_GRACE_S``, or at ``deadline`` (a ``time.monotonic()`` value)
+        when that comes first; a solver still running then is killed. Logs show
+        ``log_url`` in place of ``url``, which may carry a token.
+        """
         if urlsplit(url).scheme not in ("http", "https"):
             return None
-        async with self._slots:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    self.binary,
-                    url,
-                    "--clearance",
-                    "--wait",
-                    str(math.ceil(wait_s)),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-            except OSError as exc:
-                logger.warning("cf-solve %s could not start: %s", self.binary, exc)
-                return None
-            try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), wait_s + KILL_GRACE_S)
-            except asyncio.TimeoutError:
-                logger.info("cf-solve for %s ran past %.0fs and was killed", url, wait_s + KILL_GRACE_S)
-                return None
-            finally:
-                # Also reached when the caller is cancelled: never leave a solver running.
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-        summary = next(
-            (line for line in stderr.decode(errors="replace").splitlines() if line.startswith("summary HTTP")),
-            "",
-        )
-        if proc.returncode != 0:
-            logger.info("cf-solve for %s exited %d: %s", url, proc.returncode, summary or stderr[-300:])
+        budget = wait_s + KILL_GRACE_S
+        if deadline is not None:
+            budget = min(budget, deadline - time.monotonic())
+        try:
+            ran = await asyncio.wait_for(self._run(url, wait_s, budget, log_url), budget)
+        except asyncio.TimeoutError:
+            logger.info("cf-solve for %s gave no answer within %.1fs and was stopped", log_url, budget)
+            return None
+        if ran is None:
+            return None
+        returncode, stdout, stderr = ran
+        # The solver may echo its URL.
+        report = stderr.decode(errors="replace").replace(url, log_url)
+        summary = next((line for line in report.splitlines() if line.startswith("summary HTTP")), "")
+        if returncode != 0:
+            logger.info("cf-solve for %s exited %d: %s", log_url, returncode, summary or report[-300:])
             return None
         user_agent = ""
         headers: list[tuple[str, str]] = []
@@ -112,7 +107,43 @@ class CloudflareSolver:
             else:
                 headers.append((name, value))
         if not user_agent or not headers:
-            logger.info("cf-solve for %s printed no clearance: %s", url, summary)
+            logger.info("cf-solve for %s printed no clearance: %s", log_url, summary)
             return None
-        logger.info("cf-solve for %s: %s", url, summary)
+        logger.info("cf-solve for %s: %s", log_url, summary)
         return Clearance(user_agent, tuple(headers))
+
+    async def _run(
+        self, url: str, wait_s: float, budget: float, log_url: str
+    ) -> tuple[int, bytes, bytes] | None:
+        """One solve in a free slot: (exit status, stdout, stderr), or None when it never ran."""
+        started = time.monotonic()
+        # Only a caller that had to wait re-checks the floor: one that took a
+        # free slot spent nothing of the budget the client already checked.
+        queued = self._slots.locked()
+        async with self._slots:
+            left = budget - (time.monotonic() - started)
+            if queued and left < SOLVE_MIN_BUDGET_S:
+                logger.info("cf-solve for %s skipped: %.1fs left after waiting for a slot", log_url, left)
+                return None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    self.binary,
+                    url,
+                    "--clearance",
+                    "--wait",
+                    str(math.ceil(min(wait_s, left))),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except OSError as exc:
+                logger.warning("cf-solve %s could not start: %s", self.binary, exc)
+                return None
+            try:
+                stdout, stderr = await proc.communicate()
+            finally:
+                # Also reached when the budget runs out or the caller is
+                # cancelled: never leave a solver running.
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+        return proc.returncode, stdout, stderr

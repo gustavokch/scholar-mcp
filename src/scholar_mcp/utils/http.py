@@ -27,6 +27,7 @@ from scholar_mcp.utils.cf_solver import (
 )
 from scholar_mcp.utils.ctxstate import ContextScoped
 from scholar_mcp.utils.impersonate import (
+    CURL_MIN_TIMEOUT_S,
     IDENTITIES,
     REFUSAL_STATUSES,
     Identity,
@@ -611,12 +612,13 @@ class AsyncHttpClient:
         merged into a single status-policy object; call sites pass them by
         keyword, and that convention is not enforced with a ``*`` marker.
 
-        ``bot_fallback`` retries a refusal the ladder ends with (a status in
-        ``REFUSAL_STATUSES``, or a 200 bot-check page) as each identity in
+        ``bot_fallback`` retries a refusal the ladder ends with (``is_refusal``,
+        or a terminal status in ``REFUSAL_STATUSES``) as each identity in
         ``utils.impersonate``, within the same ``deadline``. The first answer
         that is not a refusal goes through the status rules above; when every
         identity is refused, the ladder's own outcome stands. A 429 never
-        starts it. It runs only when the caller opts in and
+        starts it, and a 429 from an identity ends it and backs the host off as
+        the ladder would. It runs only when the caller opts in and
         ``settings.enable_http_impersonation`` is set.
         """
         resp = await self._get_with_retries(
@@ -944,19 +946,41 @@ class AsyncHttpClient:
     def _curl_timeout(
         self, attempt_timeout: float, deadline: float | None
     ) -> tuple[float, float] | None:
-        """curl's (connect, read) pair for one fallback attempt; None once ``deadline`` passed.
+        """curl's (connect, read) pair for one fallback attempt; None when too little time is left.
 
         curl caps the whole transfer at connect + read, so the pair splits
-        ``min(attempt_timeout, time left)`` instead of adding to it.
+        ``min(attempt_timeout, time left)`` instead of adding to it. Under
+        ``CURL_MIN_TIMEOUT_S`` left gives None, since curl would read it as no limit.
         """
         total = attempt_timeout
         if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            total = min(total, remaining)
+            total = min(total, deadline - time.monotonic())
+        if total < CURL_MIN_TIMEOUT_S:
+            return None
         connect = min(float(self.settings.connect_timeout_s), total)
         return connect, total - connect
+
+    @staticmethod
+    async def _take_turn(limiter: AsyncRateLimiter, deadline: float | None) -> bool:
+        """Acquire ``limiter`` for one fallback request; False when the wait would outlast ``deadline``.
+
+        Costed like the ladder's retry gate: the fallback follows a request
+        that just spent a token, so ``_limiter_spacing`` is what the next
+        ``acquire`` will take, and declining before it commits no token.
+        """
+        if deadline is not None and time.monotonic() + _limiter_spacing(limiter) >= deadline:
+            return False
+        await limiter.acquire()
+        return True
+
+    def _back_off(self, url: str, limiter: AsyncRateLimiter, resp: httpx.Response) -> None:
+        """Hold ``url``'s host back after a fallback 429, as the ladder would; nothing retries it."""
+        retry_after = _parse_retry_after(resp)
+        if retry_after is not None and retry_after > MAX_RETRY_AFTER:
+            host_key = _host_key(urllib.parse.urlparse(url).hostname)
+            self._mark_rate_limited(host_key, retry_after, resp.status_code)
+        else:
+            limiter.throttle(max(retry_after or 0.0, self.min_429_wait))
 
     async def _refusal_fallback(
         self,
@@ -1010,10 +1034,13 @@ class AsyncHttpClient:
         deadline: float | None,
         log_url: str,
     ) -> httpx.Response | None:
-        """One fallback request as ``identity``; None when it raised or no budget is left."""
-        if deadline is not None and time.monotonic() >= deadline:
+        """One fallback request as ``identity``; None when it raised or no budget is left.
+
+        A 429 backs the host off before it is returned.
+        """
+        if not await self._take_turn(limiter, deadline):
+            logger.info("HTTP GET %s: no budget left to try as %s", log_url, identity.name)
             return None
-        await limiter.acquire()
         timeout = self._curl_timeout(attempt_timeout, deadline)
         if timeout is None:
             logger.info("HTTP GET %s: no budget left to try as %s", log_url, identity.name)
@@ -1033,6 +1060,8 @@ class AsyncHttpClient:
             )
             return None
         logger.info("HTTP GET %s as %s answered with status %d", log_url, identity.name, resp.status_code)
+        if resp.status_code == 429:
+            self._back_off(url, limiter, resp)
         return resp
 
     async def _attempt_with_clearance(
@@ -1045,15 +1074,19 @@ class AsyncHttpClient:
         deadline: float | None,
         log_url: str,
     ) -> httpx.Response | None:
-        """Solve ``url``'s Cloudflare challenge, then request it again with the clearance."""
-        wait_s = SOLVE_MAX_WAIT_S
+        """Solve ``url``'s Cloudflare challenge, then request it again with the clearance.
+
+        The solver's own requests reach the host, so they take a limiter turn too.
+        """
+        if not await self._take_turn(limiter, deadline):
+            logger.info("HTTP GET %s: no budget left to solve its challenge", log_url)
+            return None
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining < SOLVE_MIN_BUDGET_S:
                 logger.info("HTTP GET %s: %.1fs left, too little to solve its challenge", log_url, remaining)
                 return None
-            wait_s = min(wait_s, remaining)
-        clearance = await solver.clearance(url, wait_s)
+        clearance = await solver.clearance(url, SOLVE_MAX_WAIT_S, log_url=log_url, deadline=deadline)
         if clearance is None:
             return None
         # The clearance's headers win: its cookie is valid only alongside them.

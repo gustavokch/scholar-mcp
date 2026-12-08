@@ -31,7 +31,7 @@ The Unpaywall and mirror tiers, `download_paper`, and the AAP policy search retr
 2. The Slackbot and iMessage link previewers (approach and User-Agents from [sharp-search](https://github.com/Belluxx/sharp-search), MIT).
 3. If one of those met a Cloudflare challenge and `CF_SOLVER_PATH` is set: a clearance from `cf-solve`, reused through `curl_cffi`.
 
-A rate-limit answer (429) never starts the fallback. In a live run on 2026-12-08 it recovered the publications.aap.org search, e3s-conferences and BMJ PDFs, and, through the solver, NEJM, Lancet, Wiley, Annals of Allergy and Authorea PDFs in 2-6 s each. JAMA, Hindawi, PMC's proof-of-work page and BVS stayed blocked; BVS keeps its browser tier. Which identity gets through varies by host and day. Set `ENABLE_HTTP_IMPERSONATION=false` to turn the fallback off.
+A rate-limit answer (429) never starts the fallback, and a 429 from an identity ends it and holds the host back like any other 429. In a live run on 2026-12-08 it recovered the publications.aap.org search, e3s-conferences and BMJ PDFs, and, through the solver, NEJM, Lancet, Wiley, Annals of Allergy and Authorea PDFs in 2-6 s each. JAMA, Hindawi, PMC's proof-of-work page and BVS stayed blocked; BVS keeps its browser tier. Which identity gets through varies by host and day. Set `ENABLE_HTTP_IMPERSONATION=false` to turn the fallback off.
 
 #### Building `cf-solve` (optional)
 
