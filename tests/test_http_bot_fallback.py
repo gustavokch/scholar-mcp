@@ -1,0 +1,181 @@
+"""Opt-in bot-protection fallback on ``AsyncHttpClient.get``/``get_bytes``.
+
+The identities are faked at ``scholar_mcp.utils.http.fetch_as``; the httpx
+ladder in front of them is served by respx.
+"""
+
+import time
+
+import httpx
+import pytest
+import respx
+from curl_cffi import CurlError
+
+from scholar_mcp.config import Settings
+from scholar_mcp.utils import http as http_mod
+from scholar_mcp.utils.http import AsyncHttpClient
+
+URL = "https://publisher.example/paper.pdf"
+PDF = b"%PDF-x"
+
+
+def _pdf() -> httpx.Response:
+    return httpx.Response(200, content=PDF, headers={"content-type": "application/pdf"})
+
+
+class FakeIdentities:
+    """Stands in for ``fetch_as``: answers per identity name, records every call."""
+
+    def __init__(self, answers, default):
+        self.answers = answers
+        self.default = default
+        self.calls = []
+
+    async def __call__(self, identity, url, headers, timeout):
+        self.calls.append(
+            {"identity": identity, "name": identity.name, "url": url,
+             "headers": dict(headers or {}), "timeout": timeout}
+        )
+        answer = self.answers.get(identity.name, self.default)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    @property
+    def tried(self):
+        return [call["name"] for call in self.calls]
+
+
+@pytest.fixture
+def identities(monkeypatch):
+    def install(default=None, **answers):
+        fake = FakeIdentities(answers, default or httpx.Response(403))
+        monkeypatch.setattr(http_mod, "fetch_as", fake)
+        return fake
+
+    return install
+
+
+@pytest.fixture
+async def client():
+    c = AsyncHttpClient(settings=Settings(), max_retries=1, backoff_base=0.001)
+    yield c
+    await c.aclose()
+
+
+@respx.mock
+async def test_refused_pdf_is_served_by_first_identity_that_passes(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    fake = identities(safari=httpx.Response(403), slackbot=_pdf())
+
+    assert await client.get_bytes(URL, bot_fallback=True) == PDF
+    assert fake.tried == ["safari", "slackbot"]
+    assert client.last_failure is None
+
+
+@respx.mock
+async def test_all_identities_refused_keeps_original_failure(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    fake = identities(default=httpx.Response(401))
+
+    assert await client.get(URL, bot_fallback=True) is None
+    assert client.last_failure.status == 403
+    assert fake.tried == ["safari", "slackbot", "imessage"]
+
+
+@respx.mock
+async def test_fallback_needs_opt_in_and_setting(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    fake = identities(safari=_pdf())
+    disabled = AsyncHttpClient(
+        settings=Settings(enable_http_impersonation=False), max_retries=1
+    )
+    try:
+        assert await client.get(URL) is None
+        assert await disabled.get(URL, bot_fallback=True) is None
+    finally:
+        await disabled.aclose()
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("status", [429, 404])
+@respx.mock
+async def test_rate_limit_and_not_found_never_start_identities(client, identities, status):
+    respx.get(URL).mock(return_value=httpx.Response(status))
+    fake = identities(safari=_pdf())
+
+    assert await client.get(URL, bot_fallback=True) is None
+    assert client.last_failure.status == status
+    assert fake.calls == []
+
+
+@respx.mock
+async def test_identity_answer_follows_status_rules(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    fake = identities(safari=httpx.Response(404), slackbot=_pdf())
+
+    assert await client.get(URL, bot_fallback=True) is None
+    assert client.last_failure.status == 404
+    assert fake.tried == ["safari"]
+
+
+@respx.mock
+async def test_ok_statuses_refusal(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+
+    identities(safari=httpx.Response(200, text="page"))
+    served = await client.get(URL, ok_statuses={403}, bot_fallback=True)
+    assert served.status_code == 200
+
+    identities(default=httpx.Response(401))
+    original = await client.get(URL, ok_statuses={403}, bot_fallback=True)
+    assert original.status_code == 403
+
+
+@respx.mock
+async def test_curl_error_moves_to_next_identity(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    fake = identities(safari=CurlError("reset"), slackbot=httpx.Response(200, text="page"))
+
+    resp = await client.get(URL, bot_fallback=True)
+
+    assert resp.status_code == 200
+    assert fake.tried == ["safari", "slackbot"]
+
+
+@respx.mock
+async def test_fallback_timeout_clamped_to_deadline(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    fake = identities()
+
+    await client.get(URL, deadline=time.monotonic() + 2, bot_fallback=True)
+
+    # curl caps a transfer at connect + read, so the pair's sum is the ceiling.
+    assert fake.calls
+    assert all(sum(call["timeout"]) <= 2 for call in fake.calls)
+
+
+@respx.mock
+async def test_challenge_page_on_200_starts_identities(client, identities):
+    respx.get(URL).mock(
+        return_value=httpx.Response(200, html='<div id="anubis_version">1.0</div>')
+    )
+    identities(safari=_pdf())
+
+    assert await client.get_bytes(URL, bot_fallback=True) == PDF
+
+
+@respx.mock
+async def test_caller_headers_and_params_reach_identities(client, identities):
+    respx.get(f"{URL}?download=1").mock(return_value=httpx.Response(403))
+    fake = identities()
+
+    await client.get(
+        URL,
+        headers={"Referer": "https://r.example/"},
+        params={"download": "1"},
+        bot_fallback=True,
+    )
+
+    assert fake.calls[0]["url"] == f"{URL}?download=1"
+    assert fake.calls[0]["headers"]["Referer"] == "https://r.example/"

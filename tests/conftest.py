@@ -1,3 +1,4 @@
+import httpx
 import pytest
 
 from scholar_mcp.config import Settings
@@ -20,6 +21,20 @@ def reset_limiter_registry():
     AsyncHttpClient.reset_limiters()
     yield
     AsyncHttpClient.reset_limiters()
+
+@pytest.fixture(autouse=True)
+def refuse_every_identity(monkeypatch):
+    """Keep the bot-protection fallback off the network: every identity is refused.
+
+    respx intercepts httpx only, so a mocked 403 on an opted-in request would
+    otherwise send curl_cffi to the real host. Tests of the fallback install
+    their own fake over this one.
+    """
+
+    async def refused(identity, url, headers, timeout):
+        return httpx.Response(403)
+
+    monkeypatch.setattr("scholar_mcp.utils.http.fetch_as", refused)
 
 
 @pytest.fixture
