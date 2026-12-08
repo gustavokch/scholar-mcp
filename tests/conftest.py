@@ -22,19 +22,55 @@ def reset_limiter_registry():
     yield
     AsyncHttpClient.reset_limiters()
 
+
 @pytest.fixture(autouse=True)
 def refuse_every_identity(monkeypatch):
     """Keep the bot-protection fallback off the network: every identity is refused.
 
     respx intercepts httpx only, so a mocked 403 on an opted-in request would
     otherwise send curl_cffi to the real host. Tests of the fallback install
-    their own fake over this one.
+    their own fake over this one through ``identities``.
     """
 
     async def refused(identity, url, headers, timeout):
         return httpx.Response(403)
 
     monkeypatch.setattr("scholar_mcp.utils.http.fetch_as", refused)
+
+
+class FakeIdentities:
+    """Stands in for ``fetch_as``: answers per identity name, records every call."""
+
+    def __init__(self, answers, default):
+        self.answers = answers
+        self.default = default
+        self.calls = []
+
+    async def __call__(self, identity, url, headers, timeout):
+        self.calls.append(
+            {"identity": identity, "name": identity.name, "url": url,
+             "headers": dict(headers or {}), "timeout": timeout}
+        )
+        answer = self.answers.get(identity.name, self.default)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    @property
+    def tried(self):
+        return [call["name"] for call in self.calls]
+
+
+@pytest.fixture
+def identities(monkeypatch):
+    """Install a ``FakeIdentities``; ``default`` answers every identity not named."""
+
+    def install(default=None, **answers):
+        fake = FakeIdentities(answers, default or httpx.Response(403))
+        monkeypatch.setattr("scholar_mcp.utils.http.fetch_as", fake)
+        return fake
+
+    return install
 
 
 @pytest.fixture

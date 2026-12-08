@@ -125,7 +125,7 @@ class MirrorProvider(BaseProvider):
         instead.
         """
         if not referer:
-            return await self.http_client.get_bytes(pdf_url)
+            return await self.http_client.get_bytes(pdf_url, bot_fallback=True)
 
         resp = await self.http_client.get(
             pdf_url,
@@ -139,7 +139,7 @@ class MirrorProvider(BaseProvider):
         ):
             if not allow_bare_retry:
                 return None
-            return await self.http_client.get_bytes(pdf_url)
+            return await self.http_client.get_bytes(pdf_url, bot_fallback=True)
         return resp.content
 
     async def _fetch_via_camoufox(
@@ -221,7 +221,7 @@ class MirrorProvider(BaseProvider):
 
         async def _try_mirror(mirror: str) -> tuple[bytes, str] | None:
             mirror_url = f"{mirror.rstrip('/')}/{clean_doi}"
-            resp = await self.http_client.get(mirror_url)
+            resp = await self.http_client.get(mirror_url, bot_fallback=True)
             if resp is None or resp.status_code != 200 or not resp.text:
                 return None
 

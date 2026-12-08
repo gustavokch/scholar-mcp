@@ -851,6 +851,48 @@ async def test_mirror_retries_bare_when_referer_gets_bot_challenge(client):
     assert seen == ["https://mirror1.org/10.1038/test", None]
 
 
+@respx.mock
+async def test_mirror_refused_landing_recovered_through_impersonation(client, identities):
+    respx.get("https://mirror1.org/10.1038/test").mock(return_value=httpx.Response(403))
+    identities(
+        safari=httpx.Response(
+            200,
+            html='<html><iframe src="https://pdf-host.org/paper.pdf"></iframe></html>',
+            request=httpx.Request("GET", "https://mirror1.org/10.1038/test"),
+        )
+    )
+    respx.get("https://pdf-host.org/paper.pdf").mock(
+        return_value=httpx.Response(200, content=b"%PDF-landing")
+    )
+    settings = Settings(enable_browser_fallback=False)
+    provider = MirrorProvider(client, mirrors=["https://mirror1.org"], settings=settings)
+
+    pdf_bytes, pdf_url = await provider.fetch_pdf_bytes(IdentifierMap(doi="10.1038/test"))
+
+    assert pdf_bytes == b"%PDF-landing"
+    assert pdf_url == "https://pdf-host.org/paper.pdf"
+
+
+@respx.mock
+async def test_mirror_refused_pdf_tries_identities_once_after_bare_retry(client, identities):
+    respx.get(url__startswith="https://mirror1.org").mock(
+        return_value=httpx.Response(
+            200,
+            text='<html><iframe src="https://pdf-host.org/paper.pdf"></iframe></html>',
+        )
+    )
+    respx.get("https://pdf-host.org/paper.pdf").mock(return_value=httpx.Response(403))
+    fake = identities(safari=httpx.Response(200, content=b"%PDF-impersonated"))
+    settings = Settings(enable_browser_fallback=False)
+    provider = MirrorProvider(client, mirrors=["https://mirror1.org"], settings=settings)
+
+    pdf_bytes, _ = await provider.fetch_pdf_bytes(IdentifierMap(doi="10.1038/test"))
+
+    assert pdf_bytes == b"%PDF-impersonated"
+    assert fake.tried == ["safari"]
+    assert "Referer" not in fake.calls[0]["headers"]
+
+
 class _FakeCamoufox(NamedTuple):
     """State captured by the fake browser; a bare tuple hid the third field."""
 

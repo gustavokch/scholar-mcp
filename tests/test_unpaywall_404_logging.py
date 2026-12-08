@@ -165,3 +165,22 @@ async def test_resolver_fetch_pdf_bytes_uses_unpaywall_provider(client):
     assert pdf.called
     assert bytes_data == b"%PDF-1.4 body"
     assert source == "unpaywall"
+
+
+@respx.mock
+async def test_resolver_fetch_pdf_bytes_recovers_refused_unpaywall_pdf(client, identities):
+    settings = Settings(unpaywall_email="test@example.com", enable_mirror_tier=False)
+    resolver = WaterfallResolver(settings=settings, http_client=client)
+    respx.get("https://api.unpaywall.org/v2/10.1000/x").mock(
+        return_value=httpx.Response(
+            200,
+            json={"is_oa": True, "best_oa_location": {"url_for_pdf": "https://example.org/paper.pdf"}},
+        )
+    )
+    respx.get("https://example.org/paper.pdf").mock(return_value=httpx.Response(403))
+    identities(safari=httpx.Response(200, content=b"%PDF-1.4 body"))
+
+    bytes_data, source = await resolver.fetch_pdf_bytes(IdentifierMap(doi="10.1000/x"))
+
+    assert bytes_data == b"%PDF-1.4 body"
+    assert source == "unpaywall"

@@ -170,6 +170,27 @@ async def test_unpaywall_provider_hit(client, monkeypatch):
 
 
 @respx.mock
+async def test_unpaywall_refused_pdf_recovered_through_impersonation(client, identities, monkeypatch):
+    respx.get(url__startswith=UNPAYWALL).mock(
+        return_value=httpx.Response(
+            200, json={"is_oa": True, "best_oa_location": {"url_for_pdf": "https://oa.org/paper.pdf"}}
+        )
+    )
+    respx.get("https://oa.org/paper.pdf").mock(return_value=httpx.Response(403))
+    identities(slackbot=httpx.Response(200, content=b"%PDF-slack"))
+    monkeypatch.setattr(
+        "scholar_mcp.providers.unpaywall.pdf_bytes_to_text",
+        lambda b: "Extracted PDF Body" if b == b"%PDF-slack" else "",
+    )
+
+    res = await UnpaywallProvider(client, email="t@e.com").fetch_full_text(
+        IdentifierMap(doi="10.1038/refused")
+    )
+
+    assert res is not None and res.source == "unpaywall"
+
+
+@respx.mock
 async def test_unpaywall_closed_access_is_miss(client):
     respx.get(url__startswith=UNPAYWALL).mock(
         return_value=httpx.Response(200, json={"is_oa": False, "best_oa_location": None})

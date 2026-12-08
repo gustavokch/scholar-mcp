@@ -312,6 +312,7 @@ class PediatricsEngine:
                 url,
                 params=params,
                 headers={"User-Agent": BROWSER_UA},
+                bot_fallback=True,
             )
             if resp is None:
                 raise FetchError("guideline page request failed")

@@ -127,7 +127,7 @@ class WaterfallResolver:
             try:
                 pdf_url = await self.unpaywall.fetch_oa_pdf_url(ids)
                 if pdf_url:
-                    b = await self.http_client.get_bytes(pdf_url)
+                    b = await self.http_client.get_bytes(pdf_url, bot_fallback=True)
                     if b:
                         return b, "unpaywall"
             except Exception:

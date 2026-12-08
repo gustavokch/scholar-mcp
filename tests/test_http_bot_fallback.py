@@ -12,7 +12,6 @@ import respx
 from curl_cffi import CurlError
 
 from scholar_mcp.config import Settings
-from scholar_mcp.utils import http as http_mod
 from scholar_mcp.utils.cf_solver import CLEARANCE_IMPERSONATE, Clearance
 from scholar_mcp.utils.http import AsyncHttpClient
 
@@ -22,39 +21,6 @@ PDF = b"%PDF-x"
 
 def _pdf() -> httpx.Response:
     return httpx.Response(200, content=PDF, headers={"content-type": "application/pdf"})
-
-
-class FakeIdentities:
-    """Stands in for ``fetch_as``: answers per identity name, records every call."""
-
-    def __init__(self, answers, default):
-        self.answers = answers
-        self.default = default
-        self.calls = []
-
-    async def __call__(self, identity, url, headers, timeout):
-        self.calls.append(
-            {"identity": identity, "name": identity.name, "url": url,
-             "headers": dict(headers or {}), "timeout": timeout}
-        )
-        answer = self.answers.get(identity.name, self.default)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    @property
-    def tried(self):
-        return [call["name"] for call in self.calls]
-
-
-@pytest.fixture
-def identities(monkeypatch):
-    def install(default=None, **answers):
-        fake = FakeIdentities(answers, default or httpx.Response(403))
-        monkeypatch.setattr(http_mod, "fetch_as", fake)
-        return fake
-
-    return install
 
 
 @pytest.fixture
