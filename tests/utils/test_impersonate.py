@@ -17,6 +17,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         type(self).seen.append({k.lower(): v for k, v in self.headers.items()})
+        if self.path.startswith("/search"):
+            self._silverchair_search()
+            return
         if self.path == "/start":
             self.send_response(302)
             self.send_header("Location", "/page")
@@ -32,6 +35,25 @@ class _Handler(BaseHTTPRequestHandler):
             body = b"ok"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _silverchair_search(self):
+        """A cookieless visit bounces through the autologin check onto a mangled query."""
+        if "autologincheck" in self.path:
+            body = b"results for the mangled query"
+        elif "session=1" in self.headers.get("Cookie", ""):
+            body = b"real results"
+        else:
+            self.send_response(302)
+            self.send_header("Location", self.path + "?autologincheck=redirected")
+            self.send_header("Set-Cookie", "session=1; Path=/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -75,6 +97,13 @@ async def test_fetch_as_user_agent_comes_from_identity_never_caller(server):
     assert "Chrome-X" not in safari["user-agent"]
     assert slackbot["user-agent"] == _identity("slackbot").user_agent
     assert safari["referer"] == slackbot["referer"] == "https://r.example/"
+
+
+async def test_fetch_as_completes_silverchair_autologin_round_trip(server):
+    resp = await fetch_as(_identity("safari"), f"{server}/search?q=bronchiolitis", None, TIMEOUT)
+
+    assert resp.text == "real results"
+    assert str(resp.url) == f"{server}/search?q=bronchiolitis"
 
 
 def _resp(status, body=b"", content_type: str | None = "text/html"):

@@ -8,6 +8,7 @@ no other identity may work around.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -22,6 +23,10 @@ BOT_CHECK_MARKERS = (b'id="anubis_version"', b'id="sec-if-cpt-container"')
 
 # curl has already decoded the body; keeping these would make httpx decode it again.
 _DROPPED_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+
+# Silverchair hosts (AAP, OUP, JAMA) bounce a cookieless visit through an
+# autologin check that appends this to the query, so the page answers the wrong query.
+_AUTOLOGIN_MARK = "autologincheck=redirected"
 
 
 @dataclass(frozen=True)
@@ -67,14 +72,23 @@ async def fetch_as(
 
     The User-Agent comes from the identity or its browser profile, never from
     the caller; the caller's other headers are sent as given. ``timeout`` is
-    curl's (connect, read) pair, whose sum caps the whole transfer. Raises
-    ``curl_cffi.CurlError`` on a transport failure.
+    curl's (connect, read) pair, whose sum caps the whole call. A redirect
+    that lands on a Silverchair autologin URL is followed by one more request
+    for ``url`` in the same session, which now carries the check's cookies.
+    Raises ``curl_cffi.CurlError`` on a transport failure.
     """
     sent = {k: v for k, v in (headers or {}).items() if k.lower() != "user-agent"}
     if identity.user_agent:
         sent["User-Agent"] = identity.user_agent
+    started = time.monotonic()
     async with AsyncSession(impersonate=identity.impersonate) as session:
         r = await session.get(url, headers=sent, timeout=timeout, allow_redirects=True)
+        left = sum(timeout) - (time.monotonic() - started)
+        if _AUTOLOGIN_MARK in r.url and _AUTOLOGIN_MARK not in url and left > 0:
+            connect = min(timeout[0], left)
+            r = await session.get(
+                url, headers=sent, timeout=(connect, left - connect), allow_redirects=True
+            )
     return httpx.Response(
         r.status_code,
         headers=[(k, v) for k, v in r.headers.multi_items() if k.lower() not in _DROPPED_HEADERS],
