@@ -180,7 +180,7 @@ class Settings:
         return bool(self.unpaywall_email)
 
     @classmethod
-    def load(cls) -> "Settings":
+    def load(cls) -> Settings:
         def _bool(val: str | None, default: bool) -> bool:
             if val is None:
                 return default

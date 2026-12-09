@@ -220,7 +220,7 @@ class WaterfallResolver:
                 _execute_waterfall(),
                 timeout=budget,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # Mark remaining in-flight tier as timeout
             if len(attempts) < len(tiers_plan):
                 in_flight_tier = tiers_plan[len(attempts)][0]

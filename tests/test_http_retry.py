@@ -275,9 +275,9 @@ async def test_rate_limited_host_is_reprobed_once_the_capped_window_passes(monke
 async def test_http_date_retry_after_beyond_cap_fails_fast():
     """The HTTP-date form of Retry-After takes the same fail-fast path as the
     delta-seconds form: one attempt, then the host short-circuits."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
 
-    far = (datetime.now(timezone.utc) + timedelta(days=1)).strftime(
+    far = (datetime.now(UTC) + timedelta(days=1)).strftime(
         "%a, %d %b %Y %H:%M:%S GMT"
     )
     client, calls = _client_with_handler(

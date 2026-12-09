@@ -541,11 +541,11 @@ def test_parse_retry_after_delta_seconds():
 
 
 def test_parse_retry_after_http_date():
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
 
     from scholar_mcp.utils.http import _parse_retry_after
 
-    future = datetime.now(timezone.utc) + timedelta(seconds=60)
+    future = datetime.now(UTC) + timedelta(seconds=60)
     date_str = future.strftime("%a, %d %b %Y %H:%M:%S GMT")
     resp = httpx.Response(429, headers={"Retry-After": date_str})
     val = _parse_retry_after(resp)

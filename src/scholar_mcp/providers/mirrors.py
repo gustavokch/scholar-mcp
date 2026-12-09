@@ -201,7 +201,7 @@ class MirrorProvider(BaseProvider):
             return await asyncio.wait_for(
                 _try_mirrors(), timeout=_CAMOUFOX_TOTAL_TIMEOUT
             )
-        except (asyncio.TimeoutError, Exception):
+        except Exception:
             return None, None
 
     async def fetch_pdf_bytes(
@@ -246,7 +246,7 @@ class MirrorProvider(BaseProvider):
                     _try_mirror(mirror), timeout=self.settings.mirror_timeout_s
                 )
             except Exception:
-                # asyncio.TimeoutError included: this is ordering metadata, not
+                # TimeoutError included: this is ordering metadata, not
                 # an error channel, so every failure mode demotes the mirror.
                 result = None
             if result is not None:

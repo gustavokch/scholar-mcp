@@ -95,7 +95,7 @@ src/scholar_mcp/
 ## Local Development & Testing
 
 ```bash
-uv venv --python 3.10
+uv venv --python 3.15
 source .venv/bin/activate
 uv pip install -e ".[dev]"
 ```

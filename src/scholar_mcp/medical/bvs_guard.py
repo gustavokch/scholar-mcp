@@ -25,14 +25,12 @@ import time
 from collections.abc import Awaitable, Callable, Hashable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Any, TypeVar
-
-_T = TypeVar("_T")
+from typing import Any
 
 
 @dataclass
 class _Flight:
-    task: "asyncio.Future[Any]"
+    task: asyncio.Future[Any]
     waiters: int = 0
 
 
@@ -70,9 +68,9 @@ class BvsGuard:
             # Half-open after the cooldown: one more failure re-opens.
             self._failures = self._threshold - 1
 
-    async def single_flight(
-        self, key: Hashable, work: Callable[[], Awaitable[_T]]
-    ) -> _T:
+    async def single_flight[T](
+        self, key: Hashable, work: Callable[[], Awaitable[T]]
+    ) -> T:
         """Run ``work`` once per ``key`` at a time; concurrent callers share it.
 
         The shared request is cancelled only when its last waiter leaves, so
@@ -96,7 +94,7 @@ class BvsGuard:
                     flight.task.cancel()
 
     @staticmethod
-    def _retrieve(task: "asyncio.Future[Any]") -> None:
+    def _retrieve(task: asyncio.Future[Any]) -> None:
         # Mark the exception retrieved so an abandoned flight does not log
         # "Task exception was never retrieved".
         if not task.cancelled():

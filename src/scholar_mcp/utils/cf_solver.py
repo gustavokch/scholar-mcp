@@ -112,7 +112,7 @@ class CloudflareSolver:
             return None
         try:
             ran = await asyncio.wait_for(self._run(url, wait_s, ends, log_url, ready), budget)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.info("cf-solve for %s gave no answer within %.1fs and was stopped", log_url, budget)
             return None
         if ran is None:
