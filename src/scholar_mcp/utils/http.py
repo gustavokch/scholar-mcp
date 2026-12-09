@@ -15,9 +15,25 @@ from datetime import datetime, timezone
 from typing import Any, ClassVar, Literal
 
 import httpx
+from curl_cffi import CurlError
 
 from scholar_mcp.config import Settings
+from scholar_mcp.utils.cf_solver import (
+    CLEARANCE_IMPERSONATE,
+    SOLVE_MAX_WAIT_S,
+    SOLVE_MIN_BUDGET_S,
+    CloudflareSolver,
+    is_cloudflare_challenge,
+)
 from scholar_mcp.utils.ctxstate import ContextScoped
+from scholar_mcp.utils.impersonate import (
+    CURL_MIN_TIMEOUT_S,
+    IDENTITIES,
+    REFUSAL_STATUSES,
+    Identity,
+    fetch_as,
+    is_refusal,
+)
 from scholar_mcp.utils.rate_limit import AsyncRateLimiter
 
 logger = logging.getLogger(__name__)
@@ -376,6 +392,9 @@ class AsyncHttpClient:
                 "User-Agent": f"ScholarMCP/1.0.0 (mailto:{self.settings.pubmed_email or 'scholar-mcp@example.com'})"
             },
         )
+        self.cf_solver: CloudflareSolver | None = (
+            CloudflareSolver(self.settings.cf_solver_path) if self.settings.cf_solver_path else None
+        )
 
     def _limiter_for_url(self, url: str) -> AsyncRateLimiter:
         """Limiter for ``url``'s host, with the port and any userinfo stripped."""
@@ -549,6 +568,7 @@ class AsyncHttpClient:
         retryable_statuses: frozenset[int] | set[int] | None = None,
         deadline: float | None = None,
         request_timeout: float | None = None,
+        bot_fallback: bool = False,
     ) -> httpx.Response | None:
         """GET with rate-limiting and retries.
 
@@ -591,7 +611,61 @@ class AsyncHttpClient:
         The three status kwargs are deliberately independent and are not
         merged into a single status-policy object; call sites pass them by
         keyword, and that convention is not enforced with a ``*`` marker.
+
+        ``bot_fallback`` retries a refusal the ladder ends with (``is_refusal``,
+        or a terminal status in ``REFUSAL_STATUSES``) as each identity in
+        ``utils.impersonate``, within the same ``deadline``. The first answer
+        that is not a refusal goes through the status rules above; when every
+        identity is refused, the ladder's own outcome stands. A 429 never
+        starts it, and a 429 from an identity ends it and backs the host off as
+        the ladder would. It runs only when the caller opts in and
+        ``settings.enable_http_impersonation`` is set.
         """
+        resp = await self._get_with_retries(
+            url,
+            headers=headers,
+            params=params,
+            ok_statuses=ok_statuses,
+            quiet_statuses=quiet_statuses,
+            retryable_statuses=retryable_statuses,
+            deadline=deadline,
+            request_timeout=request_timeout,
+        )
+        if not (bot_fallback and self.settings.enable_http_impersonation):
+            return resp
+        if resp is not None:
+            refused = is_refusal(resp)
+        else:
+            failure = self.last_failure
+            refused = (
+                failure is not None
+                and failure.kind == "http"
+                and failure.status in REFUSAL_STATUSES
+            )
+        if not refused:
+            return resp
+        return await self._refusal_fallback(
+            self._inject_credentials(self._merge_params(url, params)),
+            headers,
+            resp,
+            ok_statuses=ok_statuses,
+            quiet_statuses=quiet_statuses,
+            deadline=deadline,
+            request_timeout=request_timeout,
+        )
+
+    async def _get_with_retries(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        ok_statuses: frozenset[int] | set[int] | None = None,
+        quiet_statuses: frozenset[int] | set[int] | None = None,
+        retryable_statuses: frozenset[int] | set[int] | None = None,
+        deadline: float | None = None,
+        request_timeout: float | None = None,
+    ) -> httpx.Response | None:
+        """The httpx retry ladder behind ``get``; see its docstring."""
         # Per-attempt read/write/pool ceiling. ``request_timeout`` replaces the
         # client-wide setting for this call only, for a host whose healthy
         # responses outlast it (BVS holds a connection 37-43 s when degraded,
@@ -778,27 +852,7 @@ class AsyncHttpClient:
                         )
                         await asyncio.sleep(wait_time)
                         continue
-                if ok_statuses and resp.status_code in ok_statuses:
-                    if resp.status_code >= 400:
-                        _log_expected_status(log_url, resp)
-                    self.last_failure = None
-                    return resp
-                if resp.status_code >= 400:
-                    self.last_failure = FetchFailure(
-                        "http", resp.status_code, resp.reason_phrase or ""
-                    )
-                    if quiet_statuses and resp.status_code in quiet_statuses:
-                        _log_expected_status(log_url, resp)
-                        return None
-                    logger.warning(
-                        "HTTP GET %s failed with status %d: %s",
-                        log_url,
-                        resp.status_code,
-                        _sanitize_error_body(resp.content, resp.headers.get("content-type", "")),
-                    )
-                    return None
-                self.last_failure = None
-                return resp
+                return self._settle(resp, log_url, ok_statuses, quiet_statuses)
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_attempt_cost = time.monotonic() - attempt_started
                 if _is_permanent_transport_error(exc):
@@ -861,18 +915,220 @@ class AsyncHttpClient:
                 return None
         return None
 
+    def _settle(
+        self,
+        resp: httpx.Response,
+        log_url: str,
+        ok_statuses: frozenset[int] | set[int] | None,
+        quiet_statuses: frozenset[int] | set[int] | None,
+    ) -> httpx.Response | None:
+        """Apply the caller's status rules to a final response; record ``last_failure``."""
+        if ok_statuses and resp.status_code in ok_statuses:
+            if resp.status_code >= 400:
+                _log_expected_status(log_url, resp)
+            self.last_failure = None
+            return resp
+        if resp.status_code >= 400:
+            self.last_failure = FetchFailure("http", resp.status_code, resp.reason_phrase or "")
+            if quiet_statuses and resp.status_code in quiet_statuses:
+                _log_expected_status(log_url, resp)
+                return None
+            logger.warning(
+                "HTTP GET %s failed with status %d: %s",
+                log_url,
+                resp.status_code,
+                _sanitize_error_body(resp.content, resp.headers.get("content-type", "")),
+            )
+            return None
+        self.last_failure = None
+        return resp
+
+    def _curl_timeout(
+        self, attempt_timeout: float, deadline: float | None
+    ) -> tuple[float, float] | None:
+        """curl's (connect, read) pair for one fallback attempt; None when too little time is left.
+
+        curl caps the whole transfer at connect + read, so the pair splits
+        ``min(attempt_timeout, time left)`` instead of adding to it. Under
+        ``CURL_MIN_TIMEOUT_S`` left gives None, since curl would read it as no limit.
+        """
+        total = attempt_timeout
+        if deadline is not None:
+            total = min(total, deadline - time.monotonic())
+        if total < CURL_MIN_TIMEOUT_S:
+            return None
+        connect = min(float(self.settings.connect_timeout_s), total)
+        return connect, total - connect
+
+    async def _take_turn(
+        self, url: str, limiter: AsyncRateLimiter, latest: float | None, log_url: str, what: str
+    ) -> bool:
+        """Acquire ``limiter`` for one fallback request to ``url``; False, logged, when declined.
+
+        Declined, with nothing claimed, when the turn would start at or after
+        ``latest``, or while the host is short-circuited by a long Retry-After:
+        a sibling may install one after this call's ladder checked, or while
+        this turn waits.
+        """
+        host_key = _host_key(urllib.parse.urlparse(url).hostname)
+        if self._rate_limited_status(host_key) is not None:
+            reason = "its host is rate-limited"
+        elif not await limiter.acquire_before(math.inf if latest is None else latest):
+            reason = "no budget left"
+        elif self._rate_limited_status(host_key) is not None:
+            reason = "its host is rate-limited"
+        else:
+            return True
+        logger.info("HTTP GET %s: not %s: %s", log_url, what, reason)
+        return False
+
+    def _back_off(self, url: str, limiter: AsyncRateLimiter, resp: httpx.Response) -> None:
+        """Hold ``url``'s host back after a fallback 429, as the ladder would; nothing retries it."""
+        retry_after = _parse_retry_after(resp)
+        if retry_after is not None and retry_after > MAX_RETRY_AFTER:
+            host_key = _host_key(urllib.parse.urlparse(url).hostname)
+            self._mark_rate_limited(host_key, retry_after, resp.status_code)
+        else:
+            limiter.throttle(max(retry_after or 0.0, self.min_429_wait))
+
+    async def _refusal_fallback(
+        self,
+        url: str,
+        headers: dict[str, str] | None,
+        original: httpx.Response | None,
+        *,
+        ok_statuses: frozenset[int] | set[int] | None,
+        quiet_statuses: frozenset[int] | set[int] | None,
+        deadline: float | None,
+        request_timeout: float | None,
+    ) -> httpx.Response | None:
+        """Try ``url`` as each identity after the ladder ended refused.
+
+        When the identities met a Cloudflare challenge and a solver is
+        configured, one more attempt reuses the clearance it produces. Returns
+        the first answer that is not a refusal, settled like a ladder response.
+        Otherwise returns ``original`` and leaves ``last_failure`` as the
+        ladder set it.
+        """
+        log_url = redact_url(url)
+        limiter = self._limiter_for_url(url)
+        attempt_timeout = float(
+            self.settings.request_timeout if request_timeout is None else request_timeout
+        )
+        challenged = False
+        for identity in IDENTITIES:
+            resp = await self._attempt_as(
+                identity, url, headers, limiter, attempt_timeout, deadline, log_url
+            )
+            if resp is None:
+                continue
+            if not is_refusal(resp):
+                return self._settle(resp, f"{log_url} (as {identity.name})", ok_statuses, quiet_statuses)
+            challenged = challenged or is_cloudflare_challenge(resp)
+        if challenged and self.cf_solver is not None:
+            resp = await self._attempt_with_clearance(
+                self.cf_solver, url, headers, limiter, attempt_timeout, deadline, log_url
+            )
+            if resp is not None and not is_refusal(resp):
+                return self._settle(resp, f"{log_url} (as cf-clearance)", ok_statuses, quiet_statuses)
+        return original
+
+    async def _attempt_as(
+        self,
+        identity: Identity,
+        url: str,
+        headers: dict[str, str] | None,
+        limiter: AsyncRateLimiter,
+        attempt_timeout: float,
+        deadline: float | None,
+        log_url: str,
+    ) -> httpx.Response | None:
+        """One fallback request as ``identity``; None when it raised or was never sent (no turn or budget).
+
+        A 429 backs the host off before it is returned.
+        """
+        if not await self._take_turn(url, limiter, deadline, log_url, f"trying as {identity.name}"):
+            return None
+        timeout = self._curl_timeout(attempt_timeout, deadline)
+        if timeout is None:
+            logger.info("HTTP GET %s: not trying as %s: no budget left", log_url, identity.name)
+            return None
+        try:
+            resp = await fetch_as(identity, url, headers, timeout)
+        except CurlError as exc:
+            logger.info("HTTP GET %s as %s raised %s: %s", log_url, identity.name, type(exc).__name__, exc)
+            return None
+        except Exception as exc:
+            logger.warning(
+                "HTTP GET %s as %s raised unexpected exception: %s",
+                log_url,
+                identity.name,
+                exc,
+                exc_info=True,
+            )
+            return None
+        logger.info("HTTP GET %s as %s answered with status %d", log_url, identity.name, resp.status_code)
+        if resp.status_code == 429:
+            self._back_off(url, limiter, resp)
+        return resp
+
+    async def _attempt_with_clearance(
+        self,
+        solver: CloudflareSolver,
+        url: str,
+        headers: dict[str, str] | None,
+        limiter: AsyncRateLimiter,
+        attempt_timeout: float,
+        deadline: float | None,
+        log_url: str,
+    ) -> httpx.Response | None:
+        """Solve ``url``'s Cloudflare challenge, then request it again with the clearance.
+
+        The solver's own requests reach the host, so a solve takes a limiter
+        turn before it queues for a solver slot, and launches only if no
+        sibling has throttled or short-circuited the host since. The turn is
+        not taken inside the slot: a wait on one host would idle a slot every
+        host shares.
+        """
+        latest = None if deadline is None else deadline - SOLVE_MIN_BUDGET_S
+        if not await self._take_turn(url, limiter, latest, log_url, "solving its challenge"):
+            return None
+        host_key = _host_key(urllib.parse.urlparse(url).hostname)
+
+        def ready() -> bool:
+            if limiter.throttled_until <= time.monotonic() and self._rate_limited_status(host_key) is None:
+                return True
+            logger.info("HTTP GET %s: not solving its challenge: its host was throttled while it queued", log_url)
+            return False
+
+        clearance = await solver.clearance(
+            url, SOLVE_MAX_WAIT_S, log_url=log_url, deadline=deadline, ready=ready
+        )
+        if clearance is None:
+            return None
+        # The clearance's headers win: its cookie is valid only alongside them.
+        sent = dict(clearance.headers)
+        taken = {name.lower() for name in sent}
+        sent.update((k, v) for k, v in (headers or {}).items() if k.lower() not in taken)
+        identity = Identity(
+            "cf-clearance", impersonate=CLEARANCE_IMPERSONATE, user_agent=clearance.user_agent
+        )
+        return await self._attempt_as(identity, url, sent, limiter, attempt_timeout, deadline, log_url)
+
     async def get_bytes(
         self,
         url: str,
         headers: dict[str, str] | None = None,
         params: dict[str, Any] | None = None,
         quiet_statuses: frozenset[int] | set[int] | None = None,
+        bot_fallback: bool = False,
     ) -> bytes | None:
         resp = await self.get(
             url,
             headers=headers,
             params=params,
             quiet_statuses=quiet_statuses,
+            bot_fallback=bot_fallback,
         )
         if resp is not None and resp.status_code == 200:
             if not self._is_unexpected_html(resp):

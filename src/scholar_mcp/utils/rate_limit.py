@@ -48,31 +48,40 @@ class AsyncRateLimiter:
             self.tokens = 0.0
             self.last_update = max(self.last_update, self.throttled_until)
 
-    def _reserve(self, tokens: float) -> float:
+    def _reserve(self, tokens: float, latest: float = math.inf) -> float | None:
         """Claim ``tokens`` and return the seconds the caller must sleep.
 
         Holds ``_lock`` across arithmetic only -- never across an await -- so
         the limiter belongs to no single event loop and is safe to share
         across threads. ``earliest`` folds in ``last_update`` so a second
         caller that arrives while the first is still sleeping queues behind
-        it instead of reserving the same instant.
+        it instead of reserving the same instant. A slot that would start at
+        or after ``latest`` (a ``time.monotonic()`` value) is not claimed:
+        the bucket is left as it was and None is returned.
         """
         with self._lock:
             now = time.monotonic()
             earliest = max(now, self.throttled_until, self.last_update)
             elapsed = earliest - self.last_update
-            self.tokens = min(self.capacity, self.tokens + elapsed * self.rate_per_sec)
-            self.last_update = earliest
-            if self.tokens >= tokens:
-                self.tokens -= tokens
-                return earliest - now
-            deficit = tokens - self.tokens
-            wait = deficit / self.rate_per_sec
-            self.tokens = 0.0
+            available = min(self.capacity, self.tokens + elapsed * self.rate_per_sec)
+            wait = max(0.0, (tokens - available) / self.rate_per_sec)
+            if earliest + wait >= latest:
+                return None
+            self.tokens = max(0.0, available - tokens)
             self.last_update = earliest + wait
-            return earliest - now + wait
+            return earliest + wait - now
 
     async def acquire(self, tokens: float = 1.0) -> None:
-        delay = self._reserve(tokens)
+        await self.acquire_before(math.inf, tokens)
+
+    async def acquire_before(self, latest: float, tokens: float = 1.0) -> bool:
+        """Acquire unless the slot would start at or after ``latest`` (``time.monotonic()``).
+
+        Declining claims nothing, so siblings queued behind keep their slots.
+        """
+        delay = self._reserve(tokens, latest)
+        if delay is None:
+            return False
         if delay > 0.0:
             await asyncio.sleep(delay)
+        return True

@@ -124,6 +124,12 @@ class Settings:
     # The loop stops starting new mirrors once the tier deadline passes.
     mirror_tier_timeout_s: float = 20.0
     enable_browser_fallback: bool = True
+    # Opted-in requests that bot protection refuses are retried as other
+    # clients (utils/impersonate.py) before any camoufox tier.
+    enable_http_impersonation: bool = True
+    # Operator-built cf-solve binary (utils/cf_solver.py); unset leaves
+    # Cloudflare challenges to the browser tiers.
+    cf_solver_path: str | None = None
     # BVS-specific gate for the camoufox tier in brazil_moh, independent of
     # the pediatrics scrapers. pesquisa.bvsalud.org 403s plain HTTP clients
     # behind a Bunny CDN shield; the browser tier is the last-resort answer.
@@ -317,5 +323,7 @@ class Settings:
                 or os.getenv("ENABLE_PLAYWRIGHT_FALLBACK"),
                 True,
             ),
+            enable_http_impersonation=_bool(os.getenv("ENABLE_HTTP_IMPERSONATION"), True),
+            cf_solver_path=_env("CF_SOLVER_PATH"),
             enable_medical_tools=_bool(os.getenv("ENABLE_MEDICAL_TOOLS"), True),
         )

@@ -23,6 +23,30 @@ When resolving paper full text from a DOI, PMID, PMCID, arXiv ID, or title, `sch
 
 Accepted identifier formats include `10.xxxx/...` DOIs, `PMID:...`, `PMC...`, arXiv IDs (`arXiv:2305.18290`, `2305.18290v2`, `hep-th/9901001`, arxiv.org abs/pdf URLs), and free-text titles.
 
+### Bot-protected hosts
+
+The Unpaywall and mirror tiers, `download_paper`, and the AAP policy search retry a request that bot protection refuses (HTTP 401, 403, 405 or 202, or an Anubis or Akamai check page) as other clients before giving up:
+
+1. Safari, through `curl_cffi` TLS impersonation.
+2. The Slackbot and iMessage link previewers (approach and User-Agents from [sharp-search](https://github.com/Belluxx/sharp-search), MIT).
+3. If one of those met a Cloudflare challenge and `CF_SOLVER_PATH` is set: a clearance from `cf-solve`, reused through `curl_cffi`.
+
+A rate-limit answer (429) never starts the fallback, and a 429 from an identity ends it and holds the host back like any other 429. In a live run on 2026-12-08 it recovered the publications.aap.org search, e3s-conferences and BMJ PDFs, and, through the solver, NEJM, Lancet, Wiley, Annals of Allergy and Authorea PDFs in 2-6 s each. JAMA, Hindawi, PMC's proof-of-work page and BVS stayed blocked; BVS keeps its browser tier. Which identity gets through varies by host and day. Set `ENABLE_HTTP_IMPERSONATION=false` to turn the fallback off.
+
+#### Building `cf-solve` (optional)
+
+`cf-solve` comes from [proofofbots/cloudflare-challenge-solver](https://github.com/proofofbots/cloudflare-challenge-solver). That repository is published without a license, so scholar-mcp neither bundles nor downloads it; check its terms before you use it. To build the commit this integration was tested with (needs a Rust toolchain):
+
+```sh
+git clone https://github.com/proofofbots/cloudflare-challenge-solver
+cd cloudflare-challenge-solver
+git checkout 0b945bd23be7e58b98a63042a469407f40f82a1b
+cargo build --release
+export CF_SOLVER_PATH="$PWD/target/release/cf-solve"
+```
+
+A solve costs about 5 s of CPU and 140 MB of memory, and at most two run at once per client. The clearance cookie is bound to the IP address it was solved from, so run the solver on the same host as scholar-mcp.
+
 ---
 
 ## Quick Start
@@ -200,7 +224,7 @@ The `journal_impact` signal reads `src/scholar_mcp/data/scimago_sjr.json`, gener
 
 `scholar-mcp` includes native medical intelligence tools backed by openFDA, RxNav, WHO Global Health Observatory, ClinicalTrials.gov, PubMed, and AAP clinical guidelines with persistent SQLite caching and cross-source deduplication.
 
-The AAP guideline and Brazilian MoH (BVS) searches and BVS full-text record lookups fall back to a headless browser (`camoufox`) when a plain HTTP request hits a Cloudflare or 403 block. A valid empty BVS lookup reports `not_found`. A failed or malformed browser response, or one cut short by `BRAZIL_FULLTEXT_TIMEOUT_S`, keeps the challenge error (`bvs request failed`, `timeout_phase: "lookup"`) rather than reading as a timeout. At most two BVS browsers run at once, shared by searches and full-text lookups. Further callers queue inside their own budget, and a caller whose wait leaves less than the 20 s floor skips the browser. `camoufox` is a core dependency, so no extra install is needed; the `medical` extra is kept as a no-op alias for older setups. Set `ENABLE_BROWSER_FALLBACK=false` to turn the fallback off. Cochrane is not a browser target: `search_medical_databases` reaches its reviews through the Europe PMC API.
+The AAP guideline and Brazilian MoH (BVS) searches and BVS full-text record lookups fall back to a headless browser (`camoufox`) when a plain HTTP request hits a Cloudflare or 403 block. The AAP policy search first tries the HTTP fallback described in [Bot-protected hosts](#bot-protected-hosts). A valid empty BVS lookup reports `not_found`. A failed or malformed browser response, or one cut short by `BRAZIL_FULLTEXT_TIMEOUT_S`, keeps the challenge error (`bvs request failed`, `timeout_phase: "lookup"`) rather than reading as a timeout. At most two BVS browsers run at once, shared by searches and full-text lookups. Further callers queue inside their own budget, and a caller whose wait leaves less than the 20 s floor skips the browser. `camoufox` is a core dependency, so no extra install is needed; the `medical` extra is kept as a no-op alias for older setups. Set `ENABLE_BROWSER_FALLBACK=false` to turn the fallback off. Cochrane is not a browser target: `search_medical_databases` reaches its reviews through the Europe PMC API.
 
 ### Medical Tool Suite
 
@@ -277,6 +301,8 @@ All options are configured via environment variables:
 | `BRAZIL_BROWSER_TIMEOUT_S` | `150.0` | Hard ceiling (seconds) on the BVS camoufox browser fallback, further capped by the remaining search-chain or full-text budget. A Camoufox launch plus page creation took 30-70 s on a loaded machine and the Bunny CDN challenge needs about 12 s more. An effective ceiling below 20 s skips the browser outright. |
 | `BRAZIL_FULLTEXT_TIMEOUT_S` | `30.0` | Whole-call ceiling (seconds) for `get_brazil_moh_full_text` network work (record lookup, browser fallback, and PDF fetch), separate from `BRAZIL_CHAIN_TIMEOUT_S`. One deadline covers both phases and bounds retries; no share is reserved for the PDF fetch. At the default, a shield 403 that is not a challenge page spends about 7 s in the retry ladder, which leaves about 23 s for the browser against its 20 s floor. Waiting for one of the two browser slots spends the same 23 s, so with more than two shielded lookups in flight the later ones usually skip the browser. On a slow link the browser is skipped, and a launch plus the ~12 s challenge rarely fits. Shielded lookups need a higher ceiling to recover (the live check for this fallback used 180 s); the browser itself stays capped by `BRAZIL_BROWSER_TIMEOUT_S`. A budget exhausted after the lookup succeeded still returns the abstract, flagged `abstract_fallback`. |
 | `ENABLE_BROWSER_FALLBACK` | `true` | Enable the last-resort camoufox (headless anti-detection Firefox) browser fallback for scraping. `ENABLE_PLAYWRIGHT_FALLBACK` still works as a legacy alias. |
+| `ENABLE_HTTP_IMPERSONATION` | `true` | Retry requests refused by bot protection as Safari (TLS impersonation), Slackbot and iMessage before any browser tier. Applies to the Unpaywall and mirror tiers, `download_paper` and the AAP policy search. See [Bot-protected hosts](#bot-protected-hosts). |
+| `CF_SOLVER_PATH` | None | Path to an operator-built `cf-solve` binary. When set, a Cloudflare challenge the other identities could not pass is solved and the request is retried with the clearance. See [Building `cf-solve`](#building-cf-solve-optional). |
 | `ENABLE_MEDICAL_TOOLS` | `true` | Master switch for medical MCP tools and persistent cache. |
 | `RANKING_ENABLED` | `true` | Master switch for `search_papers` re-ranking. |
 | `RANKING_WEIGHT_RELEVANCE` | `0.30` | Weight of the query-aware relevance signal. |

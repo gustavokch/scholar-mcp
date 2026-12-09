@@ -69,7 +69,7 @@ class UnpaywallProvider(BaseProvider):
             if not pdf_url:
                 return None
 
-            pdf_bytes = await self.http_client.get_bytes(pdf_url)
+            pdf_bytes = await self.http_client.get_bytes(pdf_url, bot_fallback=True)
             if not pdf_bytes:
                 return None
 

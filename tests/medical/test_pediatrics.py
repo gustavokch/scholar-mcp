@@ -220,6 +220,36 @@ async def test_search_aap_policy_html(tmp_path: Path):
 
 
 @respx.mock
+async def test_search_aap_policy_recovers_refused_page_through_impersonation(
+    tmp_path: Path, identities
+):
+    """publications.aap.org refuses httpx; an impersonated Safari is served the page."""
+    engine, cache, http_client = await _engine(tmp_path)
+    engine.settings.enable_browser_fallback = False
+    respx.get(AAP_URL).respond(status_code=403)
+    identities(
+        safari=httpx.Response(
+            200,
+            html="""
+    <html><body>
+      <article class="publication-item">
+        <h2><a href="/pediatrics/article/1">AAP Policy Statement on Asthma 2023</a></h2>
+        <p>Policy summary.</p>
+      </article>
+    </body></html>
+    """,
+        )
+    )
+    try:
+        guidelines, meta = await engine.search_aap_policy("asthma")
+        assert [g.title for g in guidelines] == ["AAP Policy Statement on Asthma 2023"]
+        assert meta.error is False
+    finally:
+        await cache.close()
+        await http_client.aclose()
+
+
+@respx.mock
 async def test_search_aap_guidelines_combines_and_dedups(tmp_path: Path):
     """Combined search merges the PubMed-backed bright-futures route with the
     AAP scrape and dedups identical normalized titles."""

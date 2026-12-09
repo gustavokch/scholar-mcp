@@ -15,6 +15,7 @@ from scholar_mcp.utils.browser import (
     read_content_settled,
 )
 from scholar_mcp.utils.http import AsyncHttpClient
+from scholar_mcp.utils.impersonate import REFUSAL_STATUSES, is_refusal
 
 _CAMOUFOX_MAX_MIRRORS = 3
 _CAMOUFOX_TOTAL_TIMEOUT = 20
@@ -29,11 +30,6 @@ _CAMOUFOX_INTERSTITIAL_CLEAR_MS = 5000
 # anything above "worse than every healthy mirror" buys nothing and just delays
 # a recovered mirror's climb back to the head.
 MAX_MIRROR_PENALTY = 5
-
-# Statuses that mean "this host looked at the Referer and said no". Anything else
-# (transport error, timeout, 5xx, 429, other 4xx) is a failed request, not a
-# rejected header, and must not buy a second retry ladder.
-_REFERER_REJECTED_STATUSES = frozenset({401, 403})
 
 
 def _normalize_pdf_url(url: str, base_url: str | None = None) -> str:
@@ -118,28 +114,27 @@ class MirrorProvider(BaseProvider):
 
         Some PDF hosts require the header; others use hotlink
         protection that rejects a foreign one while accepting a bare request.
-        Only a refusal -- 401/403, or a 200 bot-challenge page -- gets one retry
-        without the header, and only when ``allow_bare_retry`` is set. A request
-        that never completed is not a Referer problem, and ``get`` has already
-        spent its own retry ladder on it, so it falls through to the next mirror
-        instead.
+        Only a refusal (``is_refusal``: 202/401/403/405, a Cloudflare challenge
+        or a bot-check page) or an HTML page where a PDF was expected gets one
+        retry without the header, and only when ``allow_bare_retry`` is set.
+        Anything else (transport error, timeout, 5xx, 429, other 4xx) is a
+        failed request, not a rejected header: ``get`` has already spent its
+        own retry ladder on it, so it falls through to the next mirror instead.
         """
         if not referer:
-            return await self.http_client.get_bytes(pdf_url)
+            return await self.http_client.get_bytes(pdf_url, bot_fallback=True)
 
         resp = await self.http_client.get(
             pdf_url,
             headers={"Referer": referer},
-            ok_statuses=_REFERER_REJECTED_STATUSES,
+            ok_statuses=REFUSAL_STATUSES,
         )
         if resp is None:
             return None
-        if resp.status_code in _REFERER_REJECTED_STATUSES or self.http_client.is_unexpected_html(
-            resp
-        ):
+        if is_refusal(resp) or self.http_client.is_unexpected_html(resp):
             if not allow_bare_retry:
                 return None
-            return await self.http_client.get_bytes(pdf_url)
+            return await self.http_client.get_bytes(pdf_url, bot_fallback=True)
         return resp.content
 
     async def _fetch_via_camoufox(
@@ -221,7 +216,7 @@ class MirrorProvider(BaseProvider):
 
         async def _try_mirror(mirror: str) -> tuple[bytes, str] | None:
             mirror_url = f"{mirror.rstrip('/')}/{clean_doi}"
-            resp = await self.http_client.get(mirror_url)
+            resp = await self.http_client.get(mirror_url, bot_fallback=True)
             if resp is None or resp.status_code != 200 or not resp.text:
                 return None
 
