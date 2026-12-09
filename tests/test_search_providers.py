@@ -1173,6 +1173,91 @@ async def test_mirror_fetch_pdf_bytes_ignores_non_pdf_content(client):
     assert pdf_url is None
 
 
+@pytest.mark.parametrize(
+    "page",
+    [
+        '<title>Verification - Library</title>'
+        '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>',
+        '<title translate="ru:title">Library: проверка на робота</title>'
+        '<script src="/scripts/altcha.min.js" type="module"></script>',
+    ],
+    ids=["turnstile", "altcha"],
+)
+@respx.mock
+async def test_mirror_reports_verification_and_skips_browser(client, monkeypatch, caplog, page):
+    landing = respx.get("https://mirror1.org/10.1038/test").mock(
+        return_value=httpx.Response(200, html=page),
+    )
+    browser = _install_fake_camoufox(monkeypatch)
+    settings = Settings(enable_browser_fallback=True)
+    provider = MirrorProvider(client, mirrors=["https://mirror1.org"], settings=settings)
+
+    with caplog.at_level(logging.INFO, logger="scholar_mcp.providers.mirrors"):
+        assert await provider.fetch_pdf_bytes(IdentifierMap(doi="10.1038/test")) == (None, None)
+
+    assert landing.call_count == 1
+    assert browser.attempts == []
+    assert any("requires verification" in record.message for record in caplog.records)
+
+
+@respx.mock
+async def test_mirror_verification_does_not_disable_browser_for_other_mirrors(client, monkeypatch):
+    respx.get("https://mirror1.org/10.1038/test").mock(
+        return_value=httpx.Response(
+            200,
+            html='<title>Robot check</title><script src="/scripts/altcha.min.js"></script>',
+        ),
+    )
+    respx.get("https://mirror2.org/10.1038/test").mock(return_value=httpx.Response(404))
+    browser = _install_fake_camoufox(monkeypatch, rendered_html='<embed src="/paper.pdf">')
+    settings = Settings(enable_browser_fallback=True)
+    provider = MirrorProvider(client, mirrors=["https://mirror1.org", "https://mirror2.org"], settings=settings)
+
+    assert await provider.fetch_pdf_bytes(IdentifierMap(doi="10.1038/test")) == (
+        b"%PDF-1.5-fake-data",
+        "https://mirror2.org/paper.pdf",
+    )
+    assert browser.urls == ["https://mirror2.org/10.1038/test"]
+
+
+@respx.mock
+async def test_mirror_browser_does_not_fetch_pdf_links_on_verification_pages(client, monkeypatch):
+    respx.get("https://mirror1.org/10.1038/test").mock(return_value=httpx.Response(404))
+    browser = _install_fake_camoufox(
+        monkeypatch,
+        rendered_html='<title>Verification</title>'
+        '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>'
+        '<embed src="/placeholder.pdf">',
+    )
+    settings = Settings(enable_browser_fallback=True)
+    provider = MirrorProvider(client, mirrors=["https://mirror1.org"], settings=settings)
+
+    assert await provider.fetch_pdf_bytes(IdentifierMap(doi="10.1038/test")) == (None, None)
+    assert browser.headers == []
+
+
+@respx.mock
+async def test_mirror_article_with_verification_widget_still_serves_pdf(client):
+    respx.get("https://mirror1.org/10.1038/test").mock(
+        return_value=httpx.Response(
+            200,
+            html='<title>Journal article</title>'
+            '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>'
+            '<embed src="/paper.pdf">',
+        ),
+    )
+    respx.get("https://mirror1.org/paper.pdf").mock(
+        return_value=httpx.Response(200, content=b"%PDF-article"),
+    )
+    settings = Settings(enable_browser_fallback=False)
+    provider = MirrorProvider(client, mirrors=["https://mirror1.org"], settings=settings)
+
+    assert await provider.fetch_pdf_bytes(IdentifierMap(doi="10.1038/test")) == (
+        b"%PDF-article",
+        "https://mirror1.org/paper.pdf",
+    )
+
+
 @respx.mock
 async def test_mirror_camoufox_fallback_when_http_blocked(client, monkeypatch):
     respx.get(url__regex=r"https://mirror\d\.org.*").mock(return_value=httpx.Response(403))

@@ -1298,6 +1298,13 @@ class AsyncHttpClient:
             logger.info("HTTP GET %s: not reusing the clearance: the solver was answered 429", log_url)
             limiter.throttle(self.min_429_wait)
             return None
+        if clearance.status in (301, 302, 303, 307, 308):
+            logger.info(
+                "HTTP GET %s: not reusing the clearance: solver ended on a redirect (%d)",
+                log_url,
+                clearance.status,
+            )
+            return None
         # The clearance's headers win: its cookie is valid only alongside them.
         sent = dict(clearance.headers)
         taken = {name.lower() for name in sent}
