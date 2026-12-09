@@ -423,6 +423,17 @@ async def test_clearance_from_a_429_is_not_reused_and_backs_host_off(client, ide
 
 
 @respx.mock
+async def test_clearance_from_a_solver_redirect_is_not_reused(client, identities):
+    respx.get(URL).mock(return_value=CF_PAGE)
+    fake = identities(default=CF_PAGE, **{"cf-clearance": _pdf()})
+    client.cf_solver = FakeSolver(Clearance("UA-1", (("cookie", "example=1"),), 301))
+
+    assert await client.get_bytes(URL, bot_fallback=True) is None
+    assert "cf-clearance" not in fake.tried
+    assert client.last_failure.status == 403
+
+
+@respx.mock
 async def test_solve_and_reuse_go_to_the_host_that_served_the_challenge(client, identities):
     respx.get(URL).mock(return_value=CF_PAGE)
     landed = "https://cdn.example/paper.pdf"

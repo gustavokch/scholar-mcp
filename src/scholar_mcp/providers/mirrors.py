@@ -1,8 +1,10 @@
 import asyncio
+import logging
 import re
 import time
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
+
 from bs4 import BeautifulSoup
 
 from scholar_mcp.config import Settings
@@ -15,6 +17,8 @@ from scholar_mcp.utils.browser import (
     read_content_settled,
 )
 from scholar_mcp.utils.http import AsyncHttpClient
+
+logger = logging.getLogger(__name__)
 
 _CAMOUFOX_MAX_MIRRORS = 3
 _CAMOUFOX_TOTAL_TIMEOUT = 20
@@ -34,6 +38,23 @@ MAX_MIRROR_PENALTY = 5
 # (transport error, timeout, 5xx, 429, other 4xx) is a failed request, not a
 # rejected header, and must not buy a second retry ladder.
 _REFERER_REJECTED_STATUSES = frozenset({401, 403})
+
+_HTML_TITLE = re.compile(r"<title\b[^>]*>([^<]*)</title\s*>", re.IGNORECASE)
+
+
+def _is_verification_page(html: str) -> bool:
+    """Distinguish a verification interstitial from an article that embeds a widget."""
+    turnstile = "challenges.cloudflare.com/turnstile/" in html
+    altcha = "altcha.min.js" in html
+    if not (turnstile or altcha):
+        return False
+    match = _HTML_TITLE.search(html)
+    if match is None:
+        return False
+    title = match[1].strip().casefold()
+    return (turnstile and title.partition(" - ")[0] == "verification") or (
+        altcha and ("robot check" in title or "проверка на робота" in title)
+    )
 
 
 def _normalize_pdf_url(url: str, base_url: str | None = None) -> str:
@@ -154,9 +175,16 @@ class MirrorProvider(BaseProvider):
     async def _fetch_via_camoufox(
         self,
         clean_doi: str,
+        *,
+        blocked_mirrors: set[str] | None = None,
     ) -> tuple[bytes | None, str | None]:
         """Browser-driven scrape using Camoufox (anti-detection Firefox)
         when plain HTTP requests are blocked by upstream Cloudflare/bot-guards."""
+        mirrors = self.mirrors
+        if blocked_mirrors:
+            mirrors = [mirror for mirror in mirrors if mirror not in blocked_mirrors]
+        if not mirrors:
+            return None, None
         try:
             from camoufox.async_api import AsyncCamoufox
         except ImportError:
@@ -165,7 +193,7 @@ class MirrorProvider(BaseProvider):
         async def _try_mirrors() -> tuple[bytes | None, str | None]:
             async with AsyncCamoufox(headless=True) as browser:
                 page = await browser.new_page()
-                for mirror in self.mirrors[:_CAMOUFOX_MAX_MIRRORS]:
+                for mirror in mirrors[:_CAMOUFOX_MAX_MIRRORS]:
                     mirror_url = f"{mirror.rstrip('/')}/{clean_doi}"
                     try:
                         aborted = await goto_tolerant(
@@ -181,6 +209,9 @@ class MirrorProvider(BaseProvider):
                             ready=lambda html: not looks_like_cloudflare_challenge(html),
                         )
                         page_referer = _landing_url(page.url, mirror_url)
+                        if _is_verification_page(content):
+                            logger.info("Mirror %s requires verification", urlsplit(page_referer).hostname)
+                            continue
                         pdf_url = _extract_pdf_url(content, base_url=page_referer)
                         if not pdf_url:
                             continue
@@ -232,6 +263,7 @@ class MirrorProvider(BaseProvider):
             return None, None
 
         clean_doi = ids.doi.strip()
+        blocked_mirrors: set[str] = set()
 
         async def _try_mirror(mirror: str) -> tuple[bytes, str] | None:
             # The requests end themselves before the caller's mirror_timeout_s
@@ -239,11 +271,16 @@ class MirrorProvider(BaseProvider):
             deadline = time.monotonic() + self.settings.mirror_timeout_s
             mirror_url = f"{mirror.rstrip('/')}/{clean_doi}"
             resp = await self.http_client.get(mirror_url, bot_fallback=True, deadline=deadline)
-            if resp is None or resp.status_code != 200 or not resp.text:
+            if resp is None or resp.status_code != 200:
+                return None
+            html = resp.text
+            if _is_verification_page(html):
+                logger.info("Mirror %s requires verification", resp.url.host)
+                blocked_mirrors.add(mirror)
                 return None
 
             final_page_url = _landing_url(str(resp.url), mirror_url)
-            pdf_url = _extract_pdf_url(resp.text, base_url=final_page_url)
+            pdf_url = _extract_pdf_url(html, base_url=final_page_url)
             if not pdf_url:
                 return None
 
@@ -282,7 +319,9 @@ class MirrorProvider(BaseProvider):
             )
 
         if self.settings.enable_browser_fallback:
-            camoufox_bytes, camoufox_url = await self._fetch_via_camoufox(clean_doi)
+            camoufox_bytes, camoufox_url = await self._fetch_via_camoufox(
+                clean_doi, blocked_mirrors=blocked_mirrors
+            )
             if camoufox_bytes:
                 return camoufox_bytes, camoufox_url
 
