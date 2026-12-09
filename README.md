@@ -2,7 +2,7 @@
 
 Unified academic paper discovery and multi-tier waterfall full-text retrieval MCP server for AI assistants, research agents, and Claude Desktop.
 
-![Python](https://img.shields.io/badge/python-3.15+-blue)
+![Python](https://img.shields.io/badge/python-3.14-blue)
 
 ---
 

@@ -75,7 +75,7 @@ async def test_freed_instance_id_reuse_does_not_leak_stale_value():
         del dead  # refcount drop fires the weakref cleanup; no gc.collect(): it
         # would release the whole arena and the freed block would never be reused
         # The candidate must be the first allocation after the free: pymalloc
-        # hands the block to the next object of its size class, and on 3.15 a
+        # hands the block to the next object of its size class, and on 3.14 a
         # range object shares a Holder's 48-byte class.
         candidate = Holder()
         if id(candidate) == dead_id:

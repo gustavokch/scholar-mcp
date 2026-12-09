@@ -4,11 +4,13 @@ version = "1.0.0"
 description = "Unified academic discovery and multi-tier waterfall full-text MCP server with clean Markdown extraction"
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.15"
+# <3.15: camoufox's fingerprint generator (fpgen 1.3.0) decodes 1-character
+# base85 groups, which 3.15's base64.b85decode rejects, so no browser launches.
+requires-python = ">=3.14,<3.15"
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
     "Topic :: Internet :: WWW/HTTP",
 ]
