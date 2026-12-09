@@ -10,7 +10,8 @@ class AsyncRateLimiter:
     The token state is guarded by a ``threading.Lock`` held across plain
     arithmetic only -- never across an await -- so one limiter may be shared
     by any number of event loops and threads. ``acquire`` reserves its slot
-    under the lock and sleeps outside it.
+    under the lock and sleeps outside it; a throttle that lands during that
+    sleep and outlasts the slot sends the caller back to the queue.
     """
 
     def __init__(self, rate_per_sec: float, max_burst: float = 1.0) -> None:
@@ -38,7 +39,8 @@ class AsyncRateLimiter:
         ``last_update`` is pushed forward to ``throttled_until`` on purpose: it
         stops the bucket from accruing tokens during the pause, so the first
         request after the throttle still pays a full token interval instead of
-        firing immediately into the host that just rejected us.
+        firing immediately into the host that just rejected us. A caller
+        already sleeping on a slot inside the pause queues again when it wakes.
         """
         if not math.isfinite(duration) or duration <= 0.0:
             return
@@ -49,27 +51,27 @@ class AsyncRateLimiter:
             self.last_update = max(self.last_update, self.throttled_until)
 
     def _reserve(self, tokens: float, latest: float = math.inf) -> float | None:
-        """Claim ``tokens`` and return the seconds the caller must sleep.
+        """Claim ``tokens`` and return the ``time.monotonic()`` slot they start at.
 
         Holds ``_lock`` across arithmetic only -- never across an await -- so
         the limiter belongs to no single event loop and is safe to share
         across threads. ``earliest`` folds in ``last_update`` so a second
         caller that arrives while the first is still sleeping queues behind
         it instead of reserving the same instant. A slot that would start at
-        or after ``latest`` (a ``time.monotonic()`` value) is not claimed:
-        the bucket is left as it was and None is returned.
+        or after ``latest`` is not claimed: the bucket is left as it was and
+        None is returned.
         """
         with self._lock:
             now = time.monotonic()
             earliest = max(now, self.throttled_until, self.last_update)
             elapsed = earliest - self.last_update
             available = min(self.capacity, self.tokens + elapsed * self.rate_per_sec)
-            wait = max(0.0, (tokens - available) / self.rate_per_sec)
-            if earliest + wait >= latest:
+            slot = earliest + max(0.0, (tokens - available) / self.rate_per_sec)
+            if slot >= latest:
                 return None
             self.tokens = max(0.0, available - tokens)
-            self.last_update = earliest + wait
-            return earliest + wait - now
+            self.last_update = slot
+            return slot
 
     async def acquire(self, tokens: float = 1.0) -> None:
         await self.acquire_before(math.inf, tokens)
@@ -78,10 +80,16 @@ class AsyncRateLimiter:
         """Acquire unless the slot would start at or after ``latest`` (``time.monotonic()``).
 
         Declining claims nothing, so siblings queued behind keep their slots.
+        A throttle installed while this call sleeps that lasts past its slot
+        voids the slot (the throttle emptied the bucket), so the call reserves
+        again behind the throttle, and declines if that slot is too late.
         """
-        delay = self._reserve(tokens, latest)
-        if delay is None:
-            return False
-        if delay > 0.0:
-            await asyncio.sleep(delay)
-        return True
+        while True:
+            slot = self._reserve(tokens, latest)
+            if slot is None:
+                return False
+            delay = slot - time.monotonic()
+            if delay > 0.0:
+                await asyncio.sleep(delay)
+            if self.throttled_until <= slot:
+                return True

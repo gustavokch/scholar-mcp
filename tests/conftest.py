@@ -54,7 +54,18 @@ class FakeIdentities:
         answer = self.answers.get(identity.name, self.default)
         if isinstance(answer, Exception):
             raise answer
-        return answer
+        # Like fetch_as: a fresh response whose request names the URL it
+        # landed on, which is ``url`` unless the answer names another.
+        try:
+            landed = answer.request.url
+        except RuntimeError:
+            landed = url
+        return httpx.Response(
+            answer.status_code,
+            headers=answer.headers,
+            content=answer.content,
+            request=httpx.Request("GET", landed),
+        )
 
     @property
     def tried(self):

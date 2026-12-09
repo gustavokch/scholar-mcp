@@ -25,7 +25,7 @@ Accepted identifier formats include `10.xxxx/...` DOIs, `PMID:...`, `PMC...`, ar
 
 ### Bot-protected hosts
 
-The Unpaywall and mirror tiers, `download_paper`, and the AAP policy search retry a request that bot protection refuses (HTTP 401, 403, 405 or 202, or an Anubis or Akamai check page) as other clients before giving up:
+The Unpaywall and mirror tiers, `download_paper`, and the AAP policy search retry a request that bot protection refuses (HTTP 401, 403, 405 or 202, a Cloudflare challenge on a 403 or 503, or an Anubis or Akamai check page) as other clients before giving up:
 
 1. Safari, through `curl_cffi` TLS impersonation.
 2. The Slackbot and iMessage link previewers (approach and User-Agents from [sharp-search](https://github.com/Belluxx/sharp-search), MIT).
@@ -45,7 +45,7 @@ cargo build --release
 export CF_SOLVER_PATH="$PWD/target/release/cf-solve"
 ```
 
-A solve costs about 5 s of CPU and 140 MB of memory, and at most two run at once per client. The clearance cookie is bound to the IP address it was solved from, so run the solver on the same host as scholar-mcp.
+A solve costs about 5 s of CPU and 140 MB of memory. At most two run at once per client, and one at a time per host. The clearance cookie is bound to the IP address it was solved from, so run the solver on the same host as scholar-mcp.
 
 ---
 

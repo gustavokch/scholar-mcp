@@ -18,6 +18,7 @@ import ssl
 import time
 
 import httpx
+import pytest
 
 from scholar_mcp.config import Settings
 from scholar_mcp.utils.http import AsyncHttpClient, FetchFailure
@@ -289,5 +290,25 @@ async def test_http_date_retry_after_beyond_cap_fails_fast():
         assert await client.get("https://api.openalex.org/works/b") is None
         assert calls["count"] == 1
         assert client.last_failure == FetchFailure("http", 429, "RateLimitedCached")
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("retry_after", [None, "660"], ids=["throttle", "short-circuit"])
+async def test_429_after_a_redirect_holds_back_the_host_that_answered(retry_after):
+    """The redirector's bucket is not charged for its target's 429."""
+    headers = {"Retry-After": retry_after} if retry_after else {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "doi.example":
+            return httpx.Response(302, headers={"Location": "https://publisher.example/a"})
+        return httpx.Response(429, headers=headers)
+
+    client, _ = _client_with_handler(handler)
+    try:
+        # The deadline leaves no room for the 1 s backoff, so the ladder stops after the 429.
+        assert await client.get("https://doi.example/10.1/a", deadline=time.monotonic() + 0.5) is None
+        assert client.is_throttled("publisher.example")
+        assert not client.is_throttled("doi.example")
     finally:
         await client.aclose()

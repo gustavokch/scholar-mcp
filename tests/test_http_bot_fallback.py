@@ -4,6 +4,7 @@ The identities are faked at ``scholar_mcp.utils.http.fetch_as``; the httpx
 ladder in front of them is served by respx.
 """
 
+import asyncio
 import time
 
 import httpx
@@ -13,7 +14,7 @@ from curl_cffi import CurlError
 
 from scholar_mcp.config import Settings
 from scholar_mcp.utils.cf_solver import CLEARANCE_IMPERSONATE, Clearance
-from scholar_mcp.utils.http import AsyncHttpClient
+from scholar_mcp.utils.http import DEFAULT_HOST_RATES, AsyncHttpClient
 
 URL = "https://publisher.example/paper.pdf"
 PDF = b"%PDF-x"
@@ -65,9 +66,9 @@ async def test_fallback_needs_opt_in_and_setting(client, identities):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("status", [429, 404])
+@pytest.mark.parametrize("status", [429, 404, 503])
 @respx.mock
-async def test_rate_limit_and_not_found_never_start_identities(client, identities, status):
+async def test_rate_limit_not_found_and_outage_never_start_identities(client, identities, status):
     respx.get(URL).mock(return_value=httpx.Response(status))
     fake = identities(safari=_pdf())
 
@@ -153,13 +154,15 @@ CLEARANCE = Clearance("UA-1", (("cookie", "cf_clearance=abc"), ("accept", "*/*")
 
 
 class FakeSolver:
-    """Plays CloudflareSolver, asking ``ready`` where the real one launches."""
+    """Plays CloudflareSolver, asking ``ready`` where the real one launches; a solve lasts ``solve_s``."""
 
-    def __init__(self, clearance, before_launch=None):
+    def __init__(self, clearance, before_launch=None, solve_s=0.0):
         self.result = clearance
         self.before_launch = before_launch
+        self.solve_s = solve_s
         self.calls = []
         self.launched = 0
+        self.spans = []  # (launched, finished), monotonic
 
     async def clearance(self, url, wait_s, *, log_url, deadline=None, ready=None):
         self.calls.append((url, wait_s))
@@ -168,6 +171,9 @@ class FakeSolver:
         if ready is not None and not ready():
             return None
         self.launched += 1
+        started = time.monotonic()
+        await asyncio.sleep(self.solve_s)
+        self.spans.append((started, time.monotonic()))
         return self.result
 
 
@@ -207,6 +213,27 @@ async def test_cloudflare_503_challenge_moves_to_next_identity(client, identitie
 
     assert await client.get_bytes(URL, bot_fallback=True) == PDF
     assert fake.tried == ["safari", "slackbot"]
+
+
+@respx.mock
+async def test_cloudflare_503_challenge_ending_the_ladder_starts_identities(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(503, headers={"cf-mitigated": "challenge"}))
+    fake = identities(safari=_pdf())
+
+    assert await client.get_bytes(URL, bot_fallback=True) == PDF
+    assert fake.tried == ["safari"]
+
+
+@respx.mock
+async def test_identity_429_after_a_redirect_holds_back_the_host_that_answered(client, identities):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    landed = httpx.Request("GET", "https://cdn.example/paper.pdf")
+    identities(safari=httpx.Response(429, request=landed))
+
+    assert await client.get(URL, bot_fallback=True) is None
+
+    assert client.is_throttled("cdn.example")
+    assert not client.is_throttled("publisher.example")
 
 
 @pytest.mark.parametrize("retry_after", [None, "120"], ids=["no-header", "beyond-max"])
@@ -302,3 +329,36 @@ async def test_solver_not_launched_once_a_sibling_holds_the_host_back(
     assert solver.launched == 0
     assert "cf-clearance" not in fake.tried
     assert client.last_failure.status == 403
+
+
+@respx.mock
+async def test_solves_for_one_host_run_one_after_another(client, identities, monkeypatch):
+    monkeypatch.setitem(DEFAULT_HOST_RATES, "publisher.example", 50.0)  # 20 ms turns, inside one solve
+    respx.get(URL).mock(return_value=CF_PAGE)
+    identities(default=CF_PAGE, **{"cf-clearance": _pdf()})
+    client.cf_solver = solver = FakeSolver(CLEARANCE, solve_s=0.3)
+
+    await asyncio.gather(client.get(URL, bot_fallback=True), client.get(URL, bot_fallback=True))
+
+    (_, first_finished), (second_launched, _) = sorted(solver.spans)
+    assert second_launched >= first_finished
+
+
+@respx.mock
+async def test_solve_waiting_on_its_host_past_its_budget_is_skipped(client, identities, monkeypatch):
+    monkeypatch.setattr("scholar_mcp.utils.http.SOLVE_MIN_BUDGET_S", 0.1)
+    respx.get(URL).mock(return_value=CF_PAGE)
+    identities(default=CF_PAGE)
+    monkeypatch.setitem(DEFAULT_HOST_RATES, "publisher.example", 50.0)
+    client.cf_solver = solver = FakeSolver(CLEARANCE, solve_s=1.0)
+    first = asyncio.create_task(client.get(URL, bot_fallback=True))
+    while solver.launched == 0:
+        await asyncio.sleep(0.01)
+
+    started = time.monotonic()
+    assert await client.get(URL, deadline=started + 0.5, bot_fallback=True) is None
+    elapsed = time.monotonic() - started
+    await first
+
+    assert elapsed < 0.5
+    assert solver.launched == 1
