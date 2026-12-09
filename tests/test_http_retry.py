@@ -13,6 +13,7 @@ tested never reaches it. MockTransport re-raises the handler exception bare,
 matching what httpx's real transports do with the OS error.
 """
 
+import asyncio
 import socket
 import ssl
 import time
@@ -310,5 +311,125 @@ async def test_429_after_a_redirect_holds_back_the_host_that_answered(retry_afte
         assert await client.get("https://doi.example/10.1/a", deadline=time.monotonic() + 0.5) is None
         assert client.is_throttled("publisher.example")
         assert not client.is_throttled("doi.example")
+    finally:
+        await client.aclose()
+
+
+def _redirecting_handler(target: str, answer: httpx.Response, hits: list[str]):
+    """doi.example redirects to ``target``, which gives ``answer``; ``hits`` records every host asked."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hits.append(request.url.raw_host.decode("ascii"))
+        if request.url.host == "doi.example":
+            return httpx.Response(302, headers={"Location": target})
+        return answer
+
+    return handler
+
+
+async def test_redirect_into_a_short_circuited_host_is_not_followed():
+    hits: list[str] = []
+    answer = httpx.Response(429, headers={"Retry-After": "660"})
+    client, _ = _client_with_handler(
+        _redirecting_handler("https://publisher.example/a", answer, hits)
+    )
+    try:
+        await client.get("https://doi.example/10.1/a")
+        hits.clear()
+
+        assert await client.get("https://doi.example/10.1/b") is None
+
+        assert hits == ["doi.example"]
+        assert client.last_failure == FetchFailure("http", 429, "RateLimitedCached")
+    finally:
+        await client.aclose()
+
+
+async def test_redirect_waits_out_a_throttle_on_its_target():
+    hits: list[str] = []
+    client, _ = _client_with_handler(
+        _redirecting_handler("https://publisher.example/a", httpx.Response(200, text="ok"), hits)
+    )
+    try:
+        client._limiter_for("publisher.example").throttle(0.3)
+        started = time.monotonic()
+
+        resp = await client.get("https://doi.example/10.1/a")
+
+        assert resp is not None and resp.text == "ok"
+        assert time.monotonic() - started >= 0.29
+    finally:
+        await client.aclose()
+
+
+async def test_redirect_into_a_throttle_past_the_deadline_stops_before_the_target():
+    hits: list[str] = []
+    client, _ = _client_with_handler(
+        _redirecting_handler("https://publisher.example/a", httpx.Response(200, text="ok"), hits)
+    )
+    try:
+        client._limiter_for("publisher.example").throttle(5.0)
+        started = time.monotonic()
+
+        assert await client.get("https://doi.example/10.1/a", deadline=started + 1.0) is None
+
+        assert time.monotonic() - started < 0.5
+        assert hits == ["doi.example"]
+        assert client.last_failure == FetchFailure("transport", None, "DeadlineExceeded")
+    finally:
+        await client.aclose()
+
+
+async def test_redirect_that_needs_no_pause_creates_no_bucket_for_its_target():
+    hits: list[str] = []
+    client, _ = _client_with_handler(
+        _redirecting_handler("https://publisher.example/a", httpx.Response(200, text="ok"), hits)
+    )
+    try:
+        assert await client.get("https://doi.example/10.1/a") is not None
+
+        assert AsyncHttpClient.limiter_bucket_count() == 1
+    finally:
+        await client.aclose()
+
+
+async def test_redirected_idn_host_keeps_one_pause_for_both_spellings():
+    """httpx reports a redirect target's IDN host in Unicode; a direct request names it in punycode."""
+    hits: list[str] = []
+    answer = httpx.Response(429, headers={"Retry-After": "660"})
+    client, _ = _client_with_handler(
+        _redirecting_handler("https://xn--bcher-kva.example/a", answer, hits)
+    )
+    try:
+        await client.get("https://doi.example/10.1/a")
+        hits.clear()
+
+        assert await client.get("https://xn--bcher-kva.example/b") is None
+
+        assert hits == []
+        assert client.last_failure == FetchFailure("http", 429, "RateLimitedCached")
+    finally:
+        await client.aclose()
+
+
+async def test_ladder_declines_a_turn_a_sibling_throttle_pushes_past_its_deadline():
+    """A throttle that lands while the ladder waits for its turn must not park it past the deadline."""
+    client, calls = _client_with_handler(lambda request: httpx.Response(200))
+    try:
+        limiter = client._limiter_for("publisher.example")
+        await limiter.acquire()  # spends the burst: the ladder's turn is 0.2 s out
+        started = time.monotonic()
+
+        async def sibling_429() -> None:
+            await asyncio.sleep(0.05)
+            limiter.throttle(2.0)
+
+        sibling = asyncio.create_task(sibling_429())
+        assert await client.get("https://publisher.example/a", deadline=started + 0.6) is None
+        await sibling
+
+        assert time.monotonic() - started < 0.5
+        assert calls["count"] == 0
+        assert client.last_failure == FetchFailure("transport", None, "DeadlineExceeded")
     finally:
         await client.aclose()

@@ -9,7 +9,7 @@ import ssl
 import threading
 import time
 import urllib.parse
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Literal
@@ -160,8 +160,15 @@ def _host_key(host: str | None) -> str:
     Takes a hostname with no port and no userinfo -- use ``_limiter_for_url`` to
     get one out of a URL. Splitting a port off here would corrupt a bare IPv6
     literal, and splitting userinfo off would key the bucket on the username.
+    A Unicode hostname is keyed on its punycode spelling, the one httpx sends,
+    so a host reached under either spelling shares one bucket.
     """
     hostname = (host or "").lower().strip()
+    if not hostname.isascii():
+        try:
+            hostname = httpx.URL(scheme="http", host=hostname).raw_host.decode("ascii")
+        except httpx.InvalidURL:
+            pass
     if hostname == "ncbi.nlm.nih.gov" or hostname.endswith(".ncbi.nlm.nih.gov"):
         return "ncbi.nlm.nih.gov"
     if hostname == "arxiv.org" or hostname.endswith(".arxiv.org"):
@@ -171,16 +178,17 @@ def _host_key(host: str | None) -> str:
     return hostname
 
 
-def _answering_host(requested_url: str, resp: httpx.Response) -> str | None:
-    """Hostname of the server that sent ``resp``: ``requested_url``'s unless a redirect moved it.
+class _HopHeld(Exception):
+    """A redirect pointed at a host that is paused, so the hop was not sent.
 
-    Hosts compare as IDNA bytes, so a Unicode and a punycode spelling of one
-    host do not count as a move, and an unmoved host keeps the spelling every
-    other request keys its bucket on.
+    ``status`` is the status that short-circuited the host, or None when a
+    throttle on it would outlast the call's deadline.
     """
-    if resp.url.raw_host == httpx.URL(requested_url).raw_host:
-        return urllib.parse.urlparse(requested_url).hostname
-    return resp.url.host
+
+    def __init__(self, host_key: str, status: int | None) -> None:
+        super().__init__(host_key)
+        self.host_key = host_key
+        self.status = status
 
 
 _PERMANENT_TRANSPORT_EXCEPTIONS = (
@@ -252,6 +260,27 @@ def _parse_retry_after(resp: httpx.Response) -> float | None:
         dt = dt.replace(tzinfo=UTC)
     delta = (dt - datetime.now(UTC)).total_seconds()
     return max(0.0, delta)
+
+
+def _asks_to_wait(resp: httpx.Response) -> bool:
+    """A 429, or a retryable status with Retry-After: the host told every client to pause."""
+    if resp.status_code == 429:
+        return True
+    return resp.status_code in RETRYABLE_STATUS_CODES and _parse_retry_after(resp) is not None
+
+
+# Request headers that stay with the host they were meant for: curl and httpx
+# both drop them when a redirect changes host.
+_HOST_BOUND_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+
+
+def _headers_after_redirect(
+    requested_url: str, landed_url: str, headers: dict[str, str] | None
+) -> dict[str, str] | None:
+    """The caller's ``headers`` for a request sent straight to ``landed_url``, where ``requested_url`` led."""
+    if not headers or httpx.URL(landed_url).raw_host == httpx.URL(requested_url).raw_host:
+        return headers
+    return {k: v for k, v in headers.items() if k.lower() not in _HOST_BOUND_HEADERS}
 
 # How much of a failing response body to quote in the log. Bytes are sliced before
 # decoding so a multi-megabyte PDF or XML body is never decoded in full.
@@ -593,12 +622,17 @@ class AsyncHttpClient:
         a retry is declined once the backoff plus another attempt -- costed
         from the previous one -- would land past the deadline, the in-flight
         attempt is clamped to ``min(request_timeout, time left)``, and a rate
-        limiter that parks the call past the deadline stops it before a request
-        is issued. The point is that the ladder ends itself while the terminal
-        failure still carries the status the host answered with -- a caller's
-        outer ``asyncio.wait_for`` firing mid-attempt replaces that status with
-        a bare cancellation. ``None`` (the default) leaves the loop exactly as
-        it was for every caller that does not opt in.
+        limiter turn that would start at or past the deadline is declined
+        before a request is issued. The point is that the ladder ends itself
+        while the terminal failure still carries the status the host answered
+        with -- a caller's outer ``asyncio.wait_for`` firing mid-attempt
+        replaces that status with a bare cancellation. ``None`` (the default)
+        leaves the loop exactly as it was for every caller that does not opt in.
+
+        Redirects are followed one hop at a time. A hop to another host waits
+        out a throttle on that host, and is not sent while that host is
+        short-circuited: the pause a 429 installs holds for requests that
+        reach the host through a redirect, too.
 
         ``request_timeout`` replaces ``settings.request_timeout`` as the
         per-attempt read/write/pool ceiling for this call only (the connect
@@ -629,13 +663,16 @@ class AsyncHttpClient:
         ``bot_fallback`` retries a refusal the ladder ends with (its last
         response passes ``is_refusal``, even when the status rules above turned
         it into ``None``) as each identity in ``utils.impersonate``, within the
-        same ``deadline``. The first answer that is not a refusal goes through
-        the status rules above; when every identity is refused, the ladder's
-        own outcome stands. A 429 never starts it, and a 429 from an identity
-        ends it and backs off the host that sent it, as the ladder would. It
-        runs only when the caller opts in and
-        ``settings.enable_http_impersonation`` is set.
+        same ``deadline``. A Cloudflare challenge ends the ladder at once,
+        since no plain retry can pass one. The first answer that is not a
+        refusal goes through the status rules above; when every identity is
+        refused, the ladder's own outcome stands. A 429 never starts it. An
+        identity's 429, or its retryable status with Retry-After, ends it and
+        backs off the host that sent it, as the ladder would. It runs only
+        when the caller opts in and ``settings.enable_http_impersonation`` is
+        set.
         """
+        fallback = bot_fallback and self.settings.enable_http_impersonation
         resp, last = await self._get_with_retries(
             url,
             headers=headers,
@@ -645,8 +682,9 @@ class AsyncHttpClient:
             retryable_statuses=retryable_statuses,
             deadline=deadline,
             request_timeout=request_timeout,
+            challenge_ends=fallback,
         )
-        if not (bot_fallback and self.settings.enable_http_impersonation):
+        if not fallback:
             return resp
         if last is None or not is_refusal(last):
             return resp
@@ -670,13 +708,16 @@ class AsyncHttpClient:
         retryable_statuses: frozenset[int] | set[int] | None = None,
         deadline: float | None = None,
         request_timeout: float | None = None,
+        challenge_ends: bool = False,
     ) -> tuple[httpx.Response | None, httpx.Response | None]:
         """The httpx retry ladder behind ``get``; see its docstring.
 
         Returns ``get``'s result and the response ``last_failure`` describes
         (the one returned, if any), so a refusal the status rules turned into
         ``None`` stays inspectable; the second is None when the ladder ended
-        without a response.
+        without a response. ``challenge_ends`` makes a Cloudflare challenge
+        final rather than retryable, for a caller with a fallback that can
+        pass it.
         """
         # Per-attempt read/write/pool ceiling. ``request_timeout`` replaces the
         # client-wide setting for this call only, for a host whose healthy
@@ -714,20 +755,21 @@ class AsyncHttpClient:
         # and its ContextScoped dict is shared with child tasks, so a stale
         # FetchFailure outlives the call that made it. The bailout below needs
         # the intra-call answer -- keep the 503 from the attempt before the
-        # limiter parked us past the deadline -- without inheriting an earlier
-        # call's status for a call that opened no socket.
+        # limiter declined a turn past the deadline -- without inheriting an
+        # earlier call's status for a call that opened no socket.
         recorded_failure = False
         last_resp: httpx.Response | None = None
 
         for attempt in range(self.max_retries):
-            await limiter.acquire()
-            request_kwargs: dict[str, Any] = {}
+            got_turn = await limiter.acquire_before(math.inf if deadline is None else deadline)
+            timeout: httpx.Timeout | None = None
             if deadline is not None:
-                # Recomputed after acquire(), not before: the limiter can park
+                # Recomputed after the turn, not before: the limiter can park
                 # the call on its own (1 req/s buckets, plus the throttle a 429
-                # or a shielded 403 installs) for longer than the whole budget.
+                # or a shielded 403 installs), and declines a turn that would
+                # start past the deadline.
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if not got_turn or remaining <= 0:
                     if not recorded_failure:
                         self.last_failure = FetchFailure(
                             "transport", None, "DeadlineExceeded"
@@ -739,20 +781,9 @@ class AsyncHttpClient:
                         self.max_retries,
                     )
                     return None, last_resp
-                # The deadline is a ceiling, never a floor: a request_timeout
-                # shorter than the time left still wins. Per-phase, and the
-                # connect bound is preserved rather than re-raised to the
-                # whole remaining budget -- a scalar min(request_timeout,
-                # remaining) here is what let one dead host consume a full
-                # 30 s ceiling in a single connect.
-                request_kwargs["timeout"] = httpx.Timeout(
-                    connect=min(float(self.settings.connect_timeout_s), remaining),
-                    read=min(attempt_timeout, remaining),
-                    write=min(attempt_timeout, remaining),
-                    pool=min(attempt_timeout, remaining),
-                )
+                timeout = self._deadline_timeout(attempt_timeout, remaining)
             elif request_timeout is not None:
-                request_kwargs["timeout"] = httpx.Timeout(
+                timeout = httpx.Timeout(
                     connect=float(self.settings.connect_timeout_s),
                     read=attempt_timeout,
                     write=attempt_timeout,
@@ -763,15 +794,14 @@ class AsyncHttpClient:
             # turn a transport error into an UnboundLocalError.
             attempt_started = time.monotonic()
             try:
-                resp = await self.client.get(
-                    target_url, headers=headers, **request_kwargs
+                resp = await self._send_following(
+                    target_url, headers, timeout, host_key, deadline, attempt_timeout
                 )
                 last_attempt_cost = time.monotonic() - attempt_started
                 last_resp = resp
                 # Every verdict below belongs to the host that sent the
                 # response, which a redirect may have moved off the requested one.
-                answered = _host_key(_answering_host(target_url, resp))
-                answered_limiter = limiter if answered == host_key else self._limiter_for(answered)
+                answered = _host_key(resp.url.host)
                 # A bot-shield 403 normally behaves like a 429: throttle the whole
                 # host bucket and retry. The exception is a 403 carrying a JS
                 # challenge page, which no number of plain HTTP retries can pass.
@@ -799,6 +829,11 @@ class AsyncHttpClient:
                     or ncbi_viewer_timeout
                 )
                 retry_after = _parse_retry_after(resp) if is_retryable else None
+                # A Cloudflare challenge answers every plain retry the same way;
+                # a caller whose fallback can pass one gets it at once.
+                final_challenge = (
+                    challenge_ends and is_retryable and is_cloudflare_challenge(resp)
+                )
                 if retry_after is not None and retry_after > MAX_RETRY_AFTER:
                     # Falls through to the terminal path, which reports the
                     # real status. Not a limiter throttle: that would park
@@ -811,7 +846,7 @@ class AsyncHttpClient:
                         resp.status_code,
                         retry_after,
                     )
-                elif is_retryable and attempt < self.max_retries - 1:
+                elif is_retryable and attempt < self.max_retries - 1 and not final_challenge:
                     calc_wait = self.backoff_base * (2**attempt) + random.uniform(
                         0, 0.1 * self.backoff_base
                     )
@@ -825,11 +860,11 @@ class AsyncHttpClient:
                         wait_time = max(
                             retry_after or 0.0, calc_wait, self.min_429_wait
                         )
-                        answered_limiter.throttle(wait_time)
+                        self._limiter_for(answered).throttle(wait_time)
                     else:
                         wait_time = max(retry_after or 0.0, calc_wait)
                         if retry_after is not None:
-                            answered_limiter.throttle(wait_time)
+                            self._limiter_for(answered).throttle(wait_time)
 
                     self.last_failure = FetchFailure(
                         "http", resp.status_code, resp.reason_phrase or ""
@@ -870,6 +905,25 @@ class AsyncHttpClient:
                         await asyncio.sleep(wait_time)
                         continue
                 return self._settle(resp, log_url, ok_statuses, quiet_statuses), resp
+            except _HopHeld as held:
+                # Nothing reached the paused host, and no fallback may: its
+                # identities would follow the same redirect.
+                if held.status is not None:
+                    self.last_failure = FetchFailure("http", held.status, "RateLimitedCached")
+                    reason = "is rate-limited"
+                else:
+                    if not recorded_failure:
+                        self.last_failure = FetchFailure("transport", None, "DeadlineExceeded")
+                    reason = "is throttled past the budget"
+                logger.info(
+                    "HTTP GET %s stopped on attempt %d/%d: it redirects to %s, which %s",
+                    log_url,
+                    attempt + 1,
+                    self.max_retries,
+                    held.host_key,
+                    reason,
+                )
+                return None, None
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_attempt_cost = time.monotonic() - attempt_started
                 if _is_permanent_transport_error(exc):
@@ -960,6 +1014,81 @@ class AsyncHttpClient:
         self.last_failure = None
         return resp
 
+    def _deadline_timeout(self, attempt_timeout: float, remaining: float) -> httpx.Timeout:
+        """One attempt's httpx timeout with ``remaining`` seconds left before the deadline.
+
+        The deadline is a ceiling, never a floor: a request_timeout shorter
+        than the time left still wins. Per-phase, and the connect bound is
+        preserved rather than re-raised to the whole remaining budget -- a
+        scalar min(request_timeout, remaining) here is what let one dead host
+        consume a full 30 s ceiling in a single connect.
+        """
+        return httpx.Timeout(
+            connect=min(float(self.settings.connect_timeout_s), remaining),
+            read=min(attempt_timeout, remaining),
+            write=min(attempt_timeout, remaining),
+            pool=min(attempt_timeout, remaining),
+        )
+
+    async def _send_following(
+        self,
+        url: str,
+        headers: dict[str, str] | None,
+        timeout: httpx.Timeout | None,
+        host_key: str,
+        deadline: float | None,
+        attempt_timeout: float,
+    ) -> httpx.Response:
+        """GET ``url`` with ``timeout`` (None: the client's), following redirects one hop at a time.
+
+        Before a hop leaves ``host_key``'s bucket, ``_wait_out_pause`` holds it
+        to its destination's pause. A hop that had to wait gets a timeout
+        recomputed from what is left of ``deadline``. Raises ``_HopHeld`` for a
+        hop that cannot be sent, and ``httpx.TooManyRedirects`` past the
+        client's ``max_redirects``, as httpx's own redirect loop does.
+        """
+        kwargs: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
+        request = self.client.build_request("GET", url, headers=headers, **kwargs)
+        hops = 0
+        while True:
+            resp = await self.client.send(request, follow_redirects=False)
+            hop = resp.next_request
+            if hop is None:
+                return resp
+            hops += 1
+            if hops > self.client.max_redirects:
+                raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=hop)
+            hop_key = _host_key(hop.url.host)
+            if hop_key != host_key and await self._wait_out_pause(hop_key, deadline):
+                if deadline is not None:
+                    hop.extensions["timeout"] = self._deadline_timeout(
+                        attempt_timeout, deadline - time.monotonic()
+                    ).as_dict()
+            request = hop
+
+    async def _wait_out_pause(self, host_key: str, deadline: float | None) -> bool:
+        """Sleep through a throttle on ``host_key``; True when it slept.
+
+        Read-only: a host with no bucket is not paused and gets none. Raises
+        ``_HopHeld`` while the host is short-circuited, or when its throttle
+        would end at or after ``deadline``.
+        """
+        slept = False
+        while True:
+            status = self._rate_limited_status(host_key)
+            if status is not None:
+                raise _HopHeld(host_key, status)
+            with self._limiters_lock:
+                limiter = self._limiters.get(host_key)
+            until = 0.0 if limiter is None else limiter.throttled_until
+            wait = until - time.monotonic()
+            if wait <= 0.0:
+                return slept
+            if deadline is not None and until >= deadline:
+                raise _HopHeld(host_key, None)
+            await asyncio.sleep(wait)
+            slept = True
+
     def _curl_timeout(
         self, attempt_timeout: float, deadline: float | None
     ) -> tuple[float, float] | None:
@@ -999,14 +1128,19 @@ class AsyncHttpClient:
         logger.info("HTTP GET %s: not %s: %s", log_url, what, reason)
         return False
 
-    def _back_off(self, url: str, resp: httpx.Response) -> None:
-        """Hold back the host that sent a fallback 429, as the ladder would; nothing retries it."""
-        answered = _host_key(_answering_host(url, resp))
+    def _back_off(self, resp: httpx.Response) -> None:
+        """Hold back the host that told a fallback request to wait (``_asks_to_wait``), as the ladder would.
+
+        Nothing retries the request.
+        """
+        answered = _host_key(resp.url.host)
         retry_after = _parse_retry_after(resp)
         if retry_after is not None and retry_after > MAX_RETRY_AFTER:
             self._mark_rate_limited(answered, retry_after, resp.status_code)
-        else:
+        elif resp.status_code == 429:
             self._limiter_for(answered).throttle(max(retry_after or 0.0, self.min_429_wait))
+        elif retry_after is not None:
+            self._limiter_for(answered).throttle(retry_after)
 
     async def _refusal_fallback(
         self,
@@ -1021,33 +1155,41 @@ class AsyncHttpClient:
     ) -> httpx.Response | None:
         """Try ``url`` as each identity after the ladder ended refused.
 
-        When the identities met a Cloudflare challenge and a solver is
-        configured, one more attempt reuses the clearance it produces. Returns
-        the first answer that is not a refusal, settled like a ladder response.
-        Otherwise returns ``original`` and leaves ``last_failure`` as the
-        ladder set it.
+        When an identity met a Cloudflare challenge and a solver is
+        configured, one more attempt reuses the clearance it produces for the
+        URL that challenge was served at. Returns the first answer that is not
+        a refusal, settled like a ladder response; an answer telling the
+        client to wait ends the fallback the same way. Otherwise returns
+        ``original`` and leaves ``last_failure`` as the ladder set it.
         """
         log_url = redact_url(url)
         limiter = self._limiter_for_url(url)
         attempt_timeout = float(
             self.settings.request_timeout if request_timeout is None else request_timeout
         )
-        challenged = False
+        challenged: str | None = None
         for identity in IDENTITIES:
             resp = await self._attempt_as(
                 identity, url, headers, limiter, attempt_timeout, deadline, log_url
             )
             if resp is None:
                 continue
-            if not is_refusal(resp):
+            if not is_refusal(resp) or _asks_to_wait(resp):
                 return self._settle(resp, f"{log_url} (as {identity.name})", ok_statuses, quiet_statuses)
-            challenged = challenged or is_cloudflare_challenge(resp)
-        if challenged and self.cf_solver is not None:
+            if challenged is None and is_cloudflare_challenge(resp):
+                challenged = str(resp.url)
+        if challenged is not None and self.cf_solver is not None:
             resp = await self._attempt_with_clearance(
-                self.cf_solver, url, headers, limiter, attempt_timeout, deadline, log_url
+                self.cf_solver,
+                challenged,
+                _headers_after_redirect(url, challenged, headers),
+                attempt_timeout,
+                deadline,
             )
             if resp is not None and not is_refusal(resp):
-                return self._settle(resp, f"{log_url} (as cf-clearance)", ok_statuses, quiet_statuses)
+                return self._settle(
+                    resp, f"{redact_url(challenged)} (as cf-clearance)", ok_statuses, quiet_statuses
+                )
         return original
 
     async def _attempt_as(
@@ -1062,7 +1204,9 @@ class AsyncHttpClient:
     ) -> httpx.Response | None:
         """One fallback request as ``identity``; None when it raised or was never sent (no turn or budget).
 
-        A 429 backs the host off before it is returned.
+        A Silverchair autologin replay takes a limiter turn of its own. An
+        answer telling the client to wait (``_asks_to_wait``) backs its host
+        off before it is returned.
         """
         if not await self._take_turn(url, limiter, deadline, log_url, f"trying as {identity.name}"):
             return None
@@ -1070,8 +1214,12 @@ class AsyncHttpClient:
         if timeout is None:
             logger.info("HTTP GET %s: not trying as %s: no budget left", log_url, identity.name)
             return None
+
+        def replay_turn() -> Awaitable[bool]:
+            return self._take_turn(url, limiter, deadline, log_url, f"replaying {identity.name}'s autologin")
+
         try:
-            resp = await fetch_as(identity, url, headers, timeout)
+            resp = await fetch_as(identity, url, headers, timeout, before_replay=replay_turn)
         except CurlError as exc:
             logger.info("HTTP GET %s as %s raised %s: %s", log_url, identity.name, type(exc).__name__, exc)
             return None
@@ -1085,8 +1233,8 @@ class AsyncHttpClient:
             )
             return None
         logger.info("HTTP GET %s as %s answered with status %d", log_url, identity.name, resp.status_code)
-        if resp.status_code == 429:
-            self._back_off(url, resp)
+        if _asks_to_wait(resp):
+            self._back_off(resp)
         return resp
 
     async def _attempt_with_clearance(
@@ -1094,12 +1242,16 @@ class AsyncHttpClient:
         solver: CloudflareSolver,
         url: str,
         headers: dict[str, str] | None,
-        limiter: AsyncRateLimiter,
         attempt_timeout: float,
         deadline: float | None,
-        log_url: str,
     ) -> httpx.Response | None:
-        """Solve ``url``'s Cloudflare challenge, then request it again with the clearance.
+        """Solve the Cloudflare challenge served at ``url``, then request it again with the clearance.
+
+        ``url`` is where an identity met the challenge, which a redirect may
+        have moved off the requested host, so the solve, its limiter turns
+        and the reuse all go to the host that served it. A URL carrying a
+        credential is not solved: the solver's command line, which any local
+        user can read, would show it.
 
         Solves for one host run one at a time: the next takes its limiter turn
         only once the previous solve has ended, so two solves never send their
@@ -1108,8 +1260,14 @@ class AsyncHttpClient:
         a solve takes a limiter turn before it queues for a solver slot, and
         launches only if no sibling has throttled or short-circuited the host
         since. The turn is not taken inside the slot: a wait on one host would
-        idle a slot every host shares.
+        idle a slot every host shares. A solve that ends on a 429, which
+        cf-solve reports as cleared, backs the host off instead of being reused.
         """
+        log_url = redact_url(url)
+        if log_url != url:
+            logger.info("HTTP GET %s: not solving its challenge: its URL carries a credential", log_url)
+            return None
+        limiter = self._limiter_for_url(url)
         latest = None if deadline is None else deadline - SOLVE_MIN_BUDGET_S
         host_key = _host_key(urllib.parse.urlparse(url).hostname)
         solving = self._solve_locks.setdefault(host_key, asyncio.Lock())
@@ -1136,6 +1294,10 @@ class AsyncHttpClient:
             solving.release()
         if clearance is None:
             return None
+        if clearance.status == 429:
+            logger.info("HTTP GET %s: not reusing the clearance: the solver was answered 429", log_url)
+            limiter.throttle(self.min_429_wait)
+            return None
         # The clearance's headers win: its cookie is valid only alongside them.
         sent = dict(clearance.headers)
         taken = {name.lower() for name in sent}
@@ -1152,6 +1314,7 @@ class AsyncHttpClient:
         params: dict[str, Any] | None = None,
         quiet_statuses: frozenset[int] | set[int] | None = None,
         bot_fallback: bool = False,
+        deadline: float | None = None,
     ) -> bytes | None:
         resp = await self.get(
             url,
@@ -1159,6 +1322,7 @@ class AsyncHttpClient:
             params=params,
             quiet_statuses=quiet_statuses,
             bot_fallback=bot_fallback,
+            deadline=deadline,
         )
         if resp is not None and resp.status_code == 200:
             if not self._is_unexpected_html(resp):

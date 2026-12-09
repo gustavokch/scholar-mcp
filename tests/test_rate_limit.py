@@ -168,6 +168,26 @@ async def test_acquire_before_declines_a_turn_a_later_throttle_pushes_past_lates
     assert await turn is False
 
 
+async def test_throttle_keeps_waiting_turns_in_their_order():
+    limiter = AsyncRateLimiter(rate_per_sec=5.0)  # 0.2s per token, burst 1
+    await limiter.acquire()
+    order = []
+
+    async def turn(name):
+        await limiter.acquire()
+        order.append(name)
+
+    first = asyncio.create_task(turn("first"))  # slot +0.2 s
+    await asyncio.sleep(0)
+    second = asyncio.create_task(turn("second"))  # slot +0.4 s
+    await asyncio.sleep(0.05)
+    limiter.throttle(0.2)  # covers the first slot, not the second
+
+    await asyncio.gather(first, second)
+
+    assert order == ["first", "second"]
+
+
 async def test_is_throttled_reflects_limiter_state():
     AsyncHttpClient.reset_limiters()
     client = AsyncHttpClient(Settings.load())

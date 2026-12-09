@@ -12,8 +12,6 @@ let through, while ``chrome152_macos`` and the ``chrome`` alias were refused
 on Lancet and Annals of Allergy. Hence the pinned profile below.
 """
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import math
@@ -46,17 +44,21 @@ _SAMPLE_BYTES = 65536
 _SUMMARY = re.compile(rb"^summary HTTP (\d{3}) after (\d+) ms", re.MULTILINE)
 
 
-def _summary(stderr: bytes) -> str:
+def _summary(stderr: bytes) -> tuple[str, int | None]:
+    """The solver's summary for the log, and the HTTP status its last page answered with."""
     match = _SUMMARY.search(stderr)
     if match is None:
-        return "no summary"
-    return f"HTTP {match[1].decode()} after {match[2].decode()} ms"
+        return "no summary", None
+    return f"HTTP {match[1].decode()} after {match[2].decode()} ms", int(match[1])
 
 
 @dataclass(frozen=True)
 class Clearance:
     user_agent: str
     headers: tuple[tuple[str, str], ...]  # every header to resend except the User-Agent
+    # The status the solver's last page answered with. cf-solve exits 0 on any
+    # page that is no challenge, a 429 included, so a clearance can come from one.
+    status: int | None = None
 
 
 def is_cloudflare_challenge(resp: httpx.Response) -> bool:
@@ -91,6 +93,9 @@ class CloudflareSolver:
     ) -> Clearance | None:
         """Solve ``url``'s challenge; None when the solver fails, hangs, prints nothing or is skipped.
 
+        A clearance carries the status the solver's last page answered with,
+        so the caller can tell a 429 from a cleared challenge.
+
         The whole call, the wait for a free slot included, ends after ``wait_s``
         plus ``KILL_GRACE_S``, or at ``deadline`` (a ``time.monotonic()`` value)
         when that comes first; a solver still running then is killed. A solve
@@ -118,7 +123,7 @@ class CloudflareSolver:
         if ran is None:
             return None
         returncode, stdout, stderr = ran
-        summary = _summary(stderr)
+        summary, status = _summary(stderr)
         if returncode != 0:
             logger.info("cf-solve for %s exited %d (%s)", log_url, returncode, summary)
             return None
@@ -136,7 +141,7 @@ class CloudflareSolver:
             logger.info("cf-solve for %s printed no clearance (%s)", log_url, summary)
             return None
         logger.info("cf-solve for %s: %s", log_url, summary)
-        return Clearance(user_agent, tuple(headers))
+        return Clearance(user_agent, tuple(headers), status)
 
     async def _run(
         self,

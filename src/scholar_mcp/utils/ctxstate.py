@@ -11,8 +11,6 @@ awaited it and invisible to a sibling task scheduled alongside it — exactly th
 per-request isolation an MCP tool call needs.
 """
 
-from __future__ import annotations
-
 import contextvars
 import weakref
 from collections.abc import Callable

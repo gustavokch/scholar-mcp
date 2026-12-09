@@ -362,3 +362,91 @@ async def test_solve_waiting_on_its_host_past_its_budget_is_skipped(client, iden
 
     assert elapsed < 0.5
     assert solver.launched == 1
+
+
+@respx.mock
+async def test_cloudflare_503_challenge_skips_the_ladder_retries(retrying_client, identities):
+    route = respx.get(URL).mock(
+        return_value=httpx.Response(503, headers={"cf-mitigated": "challenge"})
+    )
+    fake = identities(safari=_pdf())
+
+    assert await retrying_client.get_bytes(URL, bot_fallback=True) == PDF
+
+    assert route.call_count == 1
+    assert fake.tried == ["safari"]
+
+
+@pytest.mark.parametrize("retry_after", ["30", "120"], ids=["throttle", "short-circuit"])
+@respx.mock
+async def test_identity_503_with_retry_after_ends_fallback_and_backs_host_off(
+    client, identities, retry_after
+):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    pause = httpx.Response(503, headers={"cf-mitigated": "challenge", "Retry-After": retry_after})
+    fake = identities(safari=pause, slackbot=_pdf())
+
+    assert await client.get(URL, bot_fallback=True) is None
+
+    assert fake.tried == ["safari"]
+    assert client.last_failure.status == 503
+    assert client.is_throttled("publisher.example")
+
+
+@respx.mock
+async def test_autologin_replay_declined_once_a_sibling_short_circuits_the_host(client, monkeypatch):
+    respx.get(URL).mock(return_value=httpx.Response(403))
+    replays = []
+
+    async def fetch(identity, url, headers, timeout, *, before_replay):
+        client._mark_rate_limited("publisher.example", 120.0, 429)  # a sibling's long Retry-After
+        replays.append(await before_replay())
+        return httpx.Response(403, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr("scholar_mcp.utils.http.fetch_as", fetch)
+
+    assert await client.get(URL, bot_fallback=True) is None
+
+    assert replays == [False]
+
+
+@respx.mock
+async def test_clearance_from_a_429_is_not_reused_and_backs_host_off(client, identities):
+    respx.get(URL).mock(return_value=CF_PAGE)
+    fake = identities(default=CF_PAGE, **{"cf-clearance": _pdf()})
+    client.cf_solver = FakeSolver(Clearance("UA-1", (("accept", "*/*"),), 429))
+
+    assert await client.get(URL, bot_fallback=True) is None
+
+    assert "cf-clearance" not in fake.tried
+    assert client.is_throttled("publisher.example")
+
+
+@respx.mock
+async def test_solve_and_reuse_go_to_the_host_that_served_the_challenge(client, identities):
+    respx.get(URL).mock(return_value=CF_PAGE)
+    landed = "https://cdn.example/paper.pdf"
+    challenge = httpx.Response(403, html=CF_PAGE.text, request=httpx.Request("GET", landed))
+    fake = identities(default=challenge, **{"cf-clearance": _pdf()})
+    client.cf_solver = solver = FakeSolver(CLEARANCE)
+    headers = {"Authorization": "Bearer t", "Referer": "https://r.example/"}
+
+    assert await client.get_bytes(URL, headers=headers, bot_fallback=True) == PDF
+
+    assert solver.calls == [(landed, 20.0)]
+    reuse = fake.calls[-1]
+    assert reuse["url"] == landed
+    assert "Authorization" not in reuse["headers"]
+    assert reuse["headers"]["Referer"] == "https://r.example/"
+
+
+@respx.mock
+async def test_url_carrying_a_credential_is_never_solved(client, identities):
+    url = f"{URL}?token=secret"
+    respx.get(url).mock(return_value=CF_PAGE)
+    identities(default=CF_PAGE)
+    client.cf_solver = solver = FakeSolver(CLEARANCE)
+
+    assert await client.get(url, bot_fallback=True) is None
+
+    assert solver.calls == []

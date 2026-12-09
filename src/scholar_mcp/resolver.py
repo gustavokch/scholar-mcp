@@ -128,7 +128,9 @@ class WaterfallResolver:
                 pdf_url = await self.unpaywall.fetch_oa_pdf_url(ids)
                 if pdf_url:
                     b = await self.http_client.get_bytes(pdf_url, bot_fallback=True)
-                    if b:
+                    # A refused URL can come back from the fallback as a login
+                    # page; only a PDF is a download.
+                    if b and b.startswith(b"%PDF-"):
                         return b, "unpaywall"
             except Exception:
                 pass

@@ -81,8 +81,12 @@ def _identity(name):
     return next(i for i in IDENTITIES if i.name == name)
 
 
+async def _granted() -> bool:
+    return True
+
+
 async def test_fetch_as_follows_redirect_and_decodes_gzip_once(server):
-    resp = await fetch_as(_identity("safari"), f"{server}/start", None, TIMEOUT)
+    resp = await fetch_as(_identity("safari"), f"{server}/start", None, TIMEOUT, before_replay=_granted)
 
     assert resp.status_code == 200
     assert resp.text == HTML
@@ -93,8 +97,8 @@ async def test_fetch_as_follows_redirect_and_decodes_gzip_once(server):
 async def test_fetch_as_user_agent_comes_from_identity_never_caller(server):
     caller = {"User-Agent": "Chrome-X", "Referer": "https://r.example/"}
 
-    await fetch_as(_identity("safari"), f"{server}/echo", caller, TIMEOUT)
-    await fetch_as(_identity("slackbot"), f"{server}/echo", caller, TIMEOUT)
+    await fetch_as(_identity("safari"), f"{server}/echo", caller, TIMEOUT, before_replay=_granted)
+    await fetch_as(_identity("slackbot"), f"{server}/echo", caller, TIMEOUT, before_replay=_granted)
 
     safari, slackbot = _Handler.seen
     assert "Safari" in safari["user-agent"]
@@ -104,17 +108,38 @@ async def test_fetch_as_user_agent_comes_from_identity_never_caller(server):
 
 
 async def test_fetch_as_completes_silverchair_autologin_round_trip(server):
-    resp = await fetch_as(_identity("safari"), f"{server}/search?q=bronchiolitis", None, TIMEOUT)
+    resp = await fetch_as(
+        _identity("safari"), f"{server}/search?q=bronchiolitis", None, TIMEOUT, before_replay=_granted
+    )
 
     assert resp.text == "real results"
     assert str(resp.url) == f"{server}/search?q=bronchiolitis"
 
 
+async def test_fetch_as_skips_autologin_replay_when_its_turn_is_declined(server):
+    async def declined() -> bool:
+        return False
+
+    resp = await fetch_as(
+        _identity("safari"), f"{server}/search?q=bronchiolitis", None, TIMEOUT, before_replay=declined
+    )
+
+    assert resp.text == "results for the mangled query"
+    assert len(_Handler.seen) == 2
+
+
 async def test_fetch_as_leaves_rate_limited_autologin_landing_alone(server):
-    resp = await fetch_as(_identity("safari"), f"{server}/search?limited=1", None, TIMEOUT)
+    asked = []
+
+    async def turn() -> bool:
+        asked.append(True)
+        return True
+
+    resp = await fetch_as(_identity("safari"), f"{server}/search?limited=1", None, TIMEOUT, before_replay=turn)
 
     assert resp.status_code == 429
     assert len(_Handler.seen) == 2
+    assert asked == []
 
 
 def _resp(status, body=b"", content_type: str | None = "text/html"):

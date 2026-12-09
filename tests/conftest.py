@@ -32,7 +32,7 @@ def refuse_every_identity(monkeypatch):
     their own fake over this one through ``identities``.
     """
 
-    async def refused(identity, url, headers, timeout):
+    async def refused(identity, url, headers, timeout, *, before_replay):
         return httpx.Response(403)
 
     monkeypatch.setattr("scholar_mcp.utils.http.fetch_as", refused)
@@ -46,7 +46,7 @@ class FakeIdentities:
         self.default = default
         self.calls = []
 
-    async def __call__(self, identity, url, headers, timeout):
+    async def __call__(self, identity, url, headers, timeout, *, before_replay):
         self.calls.append(
             {"identity": identity, "name": identity.name, "url": url,
              "headers": dict(headers or {}), "timeout": timeout}

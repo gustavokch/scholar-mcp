@@ -6,10 +6,8 @@ refusal statuses, the bot-check markers and the two link-preview User-Agents.
 no other identity may work around.
 """
 
-from __future__ import annotations
-
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 import httpx
@@ -72,6 +70,8 @@ async def fetch_as(
     url: str,
     headers: Mapping[str, str] | None,
     timeout: tuple[float, float],
+    *,
+    before_replay: Callable[[], Awaitable[bool]],
 ) -> httpx.Response:
     """GET ``url`` as ``identity``, following redirects.
 
@@ -80,25 +80,31 @@ async def fetch_as(
     curl's (connect, read) pair, whose sum caps the whole call. A redirect
     that lands on a Silverchair autologin URL is followed by one more request
     for ``url`` in the same session, which now carries the check's cookies,
-    unless the landing answered 429.
+    unless the landing answered 429 or ``before_replay()``, the caller's
+    rate-limit turn for that request, returns False.
     Raises ``curl_cffi.CurlError`` on a transport failure.
     """
     sent = {k: v for k, v in (headers or {}).items() if k.lower() != "user-agent"}
     if identity.user_agent:
         sent["User-Agent"] = identity.user_agent
     started = time.monotonic()
+
+    def left() -> float:
+        return sum(timeout) - (time.monotonic() - started)
+
     async with AsyncSession(impersonate=identity.impersonate) as session:
         r = await session.get(url, headers=sent, timeout=timeout, allow_redirects=True)
-        left = sum(timeout) - (time.monotonic() - started)
         if (
             _AUTOLOGIN_MARK in r.url
             and _AUTOLOGIN_MARK not in url
             and r.status_code != 429
-            and left >= CURL_MIN_TIMEOUT_S
+            and left() >= CURL_MIN_TIMEOUT_S
+            and await before_replay()
+            and (remaining := left()) >= CURL_MIN_TIMEOUT_S
         ):
-            connect = min(timeout[0], left)
+            connect = min(timeout[0], remaining)
             r = await session.get(
-                url, headers=sent, timeout=(connect, left - connect), allow_redirects=True
+                url, headers=sent, timeout=(connect, remaining - connect), allow_redirects=True
             )
     return httpx.Response(
         r.status_code,

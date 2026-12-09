@@ -851,23 +851,17 @@ async def test_mirror_retries_bare_when_referer_gets_bot_challenge(client):
     assert seen == ["https://mirror1.org/10.1038/test", None]
 
 
-@pytest.mark.parametrize(
-    "refusal",
-    [
-        httpx.Response(405),
-        httpx.Response(202),
-        httpx.Response(200, html='<html><div id="anubis_version">1.0</div></html>'),
-    ],
-    ids=["405", "202", "anubis"],
-)
+@pytest.mark.parametrize("status", [405, 202])
 @respx.mock
-async def test_mirror_retries_bare_on_every_refusal_of_referer_request(client, refusal):
+async def test_mirror_other_refusals_of_referer_request_buy_no_bare_retry(client, status):
+    """Only 401/403 say the host rejected the Referer; other refusal statuses
+    are failed requests and must not cost a second ladder."""
     seen: list[str | None] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
         seen.append(request.headers.get("referer"))
         if request.headers.get("referer"):
-            return refusal
+            return httpx.Response(status)
         return httpx.Response(200, content=b"%PDF-bare")
 
     respx.get(url__startswith="https://mirror1.org").mock(
@@ -882,8 +876,30 @@ async def test_mirror_retries_bare_on_every_refusal_of_referer_request(client, r
 
     pdf_bytes, _ = await provider.fetch_pdf_bytes(IdentifierMap(doi="10.1038/test"))
 
-    assert pdf_bytes == b"%PDF-bare"
-    assert seen == ["https://mirror1.org/10.1038/test", None]
+    assert pdf_bytes is None
+    assert seen == ["https://mirror1.org/10.1038/test"]
+
+
+@respx.mock
+async def test_mirror_never_starts_a_solve_its_timeout_would_kill(client, identities):
+    challenge = httpx.Response(403, html="<html><title>Just a moment...</title></html>")
+    respx.get(url__startswith="https://mirror1.org").mock(return_value=challenge)
+    identities(default=challenge)
+    solves: list[str] = []
+
+    class _Solver:
+        async def clearance(self, url, wait_s, *, log_url, deadline=None, ready=None):
+            solves.append(url)
+            return None
+
+    client.cf_solver = _Solver()
+    # Under the 5 s a solve needs: the mirror's own alarm would kill one.
+    settings = Settings(enable_browser_fallback=False, mirror_timeout_s=3.0)
+    provider = MirrorProvider(client, mirrors=["https://mirror1.org"], settings=settings)
+
+    assert await provider.fetch_pdf_bytes(IdentifierMap(doi="10.1038/test")) == (None, None)
+
+    assert solves == []
 
 
 @respx.mock

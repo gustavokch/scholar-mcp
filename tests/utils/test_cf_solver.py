@@ -46,7 +46,7 @@ async def test_clearance_parses_header_lines(tmp_path):
 
     clearance = await solver.clearance(URL, wait_s=7.5, log_url=URL)
 
-    assert clearance == Clearance("UA-1", (("cookie", "cf_clearance=abc"), ("accept", "*/*")))
+    assert clearance == Clearance("UA-1", (("cookie", "cf_clearance=abc"), ("accept", "*/*")), 200)
     assert json.loads(argv_file.read_text()) == [URL, "--clearance", "--wait", "8"]
 
 
