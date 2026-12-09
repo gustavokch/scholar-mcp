@@ -67,19 +67,20 @@ async def test_value_written_in_callee_visible_to_awaiting_caller():
 async def test_freed_instance_id_reuse_does_not_leak_stale_value():
     """`id()` is reused after GC: a new instance that lands on a freed id
     must read its default, not the dead instance's value."""
-    dead = Holder()
-    dead.label = "stale"
-    dead_id = id(dead)
-    del dead  # refcount drop fires the weakref cleanup; no gc.collect(): it
-    # would release the whole arena and the freed block would never be reused
-
     recycled = None
-    for _ in range(10_000):
+    for _ in range(100):
+        dead = Holder()
+        dead.label = "stale"
+        dead_id = id(dead)
+        del dead  # refcount drop fires the weakref cleanup; no gc.collect(): it
+        # would release the whole arena and the freed block would never be reused
+        # The candidate must be the first allocation after the free: pymalloc
+        # hands the block to the next object of its size class, and on 3.14 a
+        # range object shares a Holder's 48-byte class.
         candidate = Holder()
         if id(candidate) == dead_id:
             recycled = candidate
             break
-        del candidate
     assert recycled is not None, "test setup: could not recycle the freed id"
     assert recycled.label is None
 

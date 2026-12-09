@@ -15,7 +15,6 @@ from scholar_mcp.utils.browser import (
     read_content_settled,
 )
 from scholar_mcp.utils.http import AsyncHttpClient
-from scholar_mcp.utils.impersonate import REFUSAL_STATUSES, is_refusal
 
 _CAMOUFOX_MAX_MIRRORS = 3
 _CAMOUFOX_TOTAL_TIMEOUT = 20
@@ -30,6 +29,11 @@ _CAMOUFOX_INTERSTITIAL_CLEAR_MS = 5000
 # anything above "worse than every healthy mirror" buys nothing and just delays
 # a recovered mirror's climb back to the head.
 MAX_MIRROR_PENALTY = 5
+
+# Statuses that mean "this host looked at the Referer and said no". Anything else
+# (transport error, timeout, 5xx, 429, other 4xx) is a failed request, not a
+# rejected header, and must not buy a second retry ladder.
+_REFERER_REJECTED_STATUSES = frozenset({401, 403})
 
 
 def _normalize_pdf_url(url: str, base_url: str | None = None) -> str:
@@ -108,33 +112,43 @@ class MirrorProvider(BaseProvider):
         self._mirror_penalties: dict[str, int] = {}
 
     async def _get_pdf_bytes(
-        self, pdf_url: str, referer: str | None, *, allow_bare_retry: bool = True
+        self,
+        pdf_url: str,
+        referer: str | None,
+        *,
+        allow_bare_retry: bool = True,
+        deadline: float | None = None,
     ) -> bytes | None:
         """Fetch raw PDF bytes, preferring a landing-page ``Referer``.
 
         Some PDF hosts require the header; others use hotlink
         protection that rejects a foreign one while accepting a bare request.
-        Only a refusal (``is_refusal``: 202/401/403/405, a Cloudflare challenge
-        or a bot-check page) or an HTML page where a PDF was expected gets one
-        retry without the header, and only when ``allow_bare_retry`` is set.
-        Anything else (transport error, timeout, 5xx, 429, other 4xx) is a
-        failed request, not a rejected header: ``get`` has already spent its
-        own retry ladder on it, so it falls through to the next mirror instead.
+        Only a refusal -- 401/403, or a 200 page ``is_unexpected_html``
+        recognises as a bot challenge -- gets one retry without the header,
+        and only when ``allow_bare_retry`` is set. A request that never
+        completed is not a Referer problem, and ``get`` has already spent its
+        own retry ladder on it, so it falls through to the next mirror
+        instead. Only a request without a Referer opts into the bot-protection
+        fallback, so it runs at most once per PDF. ``deadline`` (a
+        ``time.monotonic()`` value) bounds every request, the fallback's included.
         """
         if not referer:
-            return await self.http_client.get_bytes(pdf_url, bot_fallback=True)
+            return await self.http_client.get_bytes(pdf_url, bot_fallback=True, deadline=deadline)
 
         resp = await self.http_client.get(
             pdf_url,
             headers={"Referer": referer},
-            ok_statuses=REFUSAL_STATUSES,
+            ok_statuses=_REFERER_REJECTED_STATUSES,
+            deadline=deadline,
         )
         if resp is None:
             return None
-        if is_refusal(resp) or self.http_client.is_unexpected_html(resp):
+        if resp.status_code in _REFERER_REJECTED_STATUSES or self.http_client.is_unexpected_html(
+            resp
+        ):
             if not allow_bare_retry:
                 return None
-            return await self.http_client.get_bytes(pdf_url, bot_fallback=True)
+            return await self.http_client.get_bytes(pdf_url, bot_fallback=True, deadline=deadline)
         return resp.content
 
     async def _fetch_via_camoufox(
@@ -189,7 +203,10 @@ class MirrorProvider(BaseProvider):
                             pass
 
                         pdf_bytes = await self._get_pdf_bytes(
-                            pdf_url, page_referer, allow_bare_retry=not browser_refused
+                            pdf_url,
+                            page_referer,
+                            allow_bare_retry=not browser_refused,
+                            deadline=deadline,
                         )
                         if pdf_bytes and pdf_bytes.startswith(b"%PDF-"):
                             return pdf_bytes, pdf_url
@@ -197,11 +214,13 @@ class MirrorProvider(BaseProvider):
                         continue
             return None, None
 
+        # The requests inside end themselves before the alarm below cuts them off.
+        deadline = time.monotonic() + _CAMOUFOX_TOTAL_TIMEOUT
         try:
             return await asyncio.wait_for(
                 _try_mirrors(), timeout=_CAMOUFOX_TOTAL_TIMEOUT
             )
-        except (asyncio.TimeoutError, Exception):
+        except Exception:
             return None, None
 
     async def fetch_pdf_bytes(
@@ -215,8 +234,11 @@ class MirrorProvider(BaseProvider):
         clean_doi = ids.doi.strip()
 
         async def _try_mirror(mirror: str) -> tuple[bytes, str] | None:
+            # The requests end themselves before the caller's mirror_timeout_s
+            # alarm cuts them off, so a solve never starts that it would kill.
+            deadline = time.monotonic() + self.settings.mirror_timeout_s
             mirror_url = f"{mirror.rstrip('/')}/{clean_doi}"
-            resp = await self.http_client.get(mirror_url, bot_fallback=True)
+            resp = await self.http_client.get(mirror_url, bot_fallback=True, deadline=deadline)
             if resp is None or resp.status_code != 200 or not resp.text:
                 return None
 
@@ -225,7 +247,7 @@ class MirrorProvider(BaseProvider):
             if not pdf_url:
                 return None
 
-            pdf_bytes = await self._get_pdf_bytes(pdf_url, final_page_url)
+            pdf_bytes = await self._get_pdf_bytes(pdf_url, final_page_url, deadline=deadline)
             if pdf_bytes and pdf_bytes.startswith(b"%PDF-"):
                 return pdf_bytes, pdf_url
             return None
@@ -246,7 +268,7 @@ class MirrorProvider(BaseProvider):
                     _try_mirror(mirror), timeout=self.settings.mirror_timeout_s
                 )
             except Exception:
-                # asyncio.TimeoutError included: this is ordering metadata, not
+                # TimeoutError included: this is ordering metadata, not
                 # an error channel, so every failure mode demotes the mirror.
                 result = None
             if result is not None:

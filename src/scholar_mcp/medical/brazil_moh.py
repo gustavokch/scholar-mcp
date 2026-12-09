@@ -1061,7 +1061,7 @@ class BrazilMoHEngine:
             return default
         try:
             return await asyncio.wait_for(coro, budget)
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             logger.warning(
                 "brazil_moh %s stage exceeded its %.1fs budget", stage, budget
             )
@@ -2225,7 +2225,7 @@ class BrazilMoHEngine:
                 )
             else:
                 record, errored, early_payload, early_meta = await _resolve()
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             base["timeout_phase"] = "lookup"
             logger.warning(
                 "brazil_moh full text lookup for %r exceeded its %.1fs budget "
@@ -2286,7 +2286,7 @@ class BrazilMoHEngine:
                     pdf_text, error_kind = await self._extract_pdf_text(
                         record.document_url
                     )
-            except (asyncio.TimeoutError, TimeoutError):
+            except TimeoutError:
                 # Same reasoning as above: fall through to the abstract rather
                 # than return. The deadline handed to the ladder should make
                 # this the rare case -- a single attempt still in flight when

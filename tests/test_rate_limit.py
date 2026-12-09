@@ -144,6 +144,50 @@ async def test_acquire_before_declines_a_late_slot_without_claiming_it():
     await asyncio.gather(*siblings)
 
 
+async def test_throttle_installed_while_a_turn_waits_delays_that_turn():
+    limiter = AsyncRateLimiter(rate_per_sec=5.0)  # 0.2s per token, burst 1
+    await limiter.acquire()  # spends the burst: the next turn is 0.2 s out
+    started = time.monotonic()
+    turn = asyncio.create_task(limiter.acquire())
+    await asyncio.sleep(0.05)
+    limiter.throttle(0.5)  # a sibling's 429 lands while the turn sleeps
+
+    await turn
+
+    assert time.monotonic() - started >= 0.55
+
+
+async def test_acquire_before_declines_a_turn_a_later_throttle_pushes_past_latest():
+    limiter = AsyncRateLimiter(rate_per_sec=5.0)  # 0.2s per token, burst 1
+    await limiter.acquire()
+    started = time.monotonic()
+    turn = asyncio.create_task(limiter.acquire_before(started + 0.4))
+    await asyncio.sleep(0.05)
+    limiter.throttle(0.5)
+
+    assert await turn is False
+
+
+async def test_throttle_keeps_waiting_turns_in_their_order():
+    limiter = AsyncRateLimiter(rate_per_sec=5.0)  # 0.2s per token, burst 1
+    await limiter.acquire()
+    order = []
+
+    async def turn(name):
+        await limiter.acquire()
+        order.append(name)
+
+    first = asyncio.create_task(turn("first"))  # slot +0.2 s
+    await asyncio.sleep(0)
+    second = asyncio.create_task(turn("second"))  # slot +0.4 s
+    await asyncio.sleep(0.05)
+    limiter.throttle(0.2)  # covers the first slot, not the second
+
+    await asyncio.gather(first, second)
+
+    assert order == ["first", "second"]
+
+
 async def test_is_throttled_reflects_limiter_state():
     AsyncHttpClient.reset_limiters()
     client = AsyncHttpClient(Settings.load())

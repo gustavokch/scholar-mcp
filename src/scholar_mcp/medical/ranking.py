@@ -1,7 +1,7 @@
 import datetime
 import re
 from collections.abc import Callable
-from typing import Protocol, TypeVar
+from typing import Protocol
 
 from scholar_mcp.medical.models import BrazilGuideline, MedicalArticle
 from scholar_mcp.query_relax import PORTUGUESE_STOPWORDS, normalize_portuguese
@@ -62,10 +62,7 @@ class _Rankable(Protocol):
     score: float | None
 
 
-R = TypeVar("R", bound=_Rankable)
-
-
-def _rank_records(
+def _rank_records[R: _Rankable](
     records: list[R],
     query: str,
     *,

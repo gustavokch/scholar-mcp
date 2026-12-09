@@ -11,13 +11,10 @@ awaited it and invisible to a sibling task scheduled alongside it — exactly th
 per-request isolation an MCP tool call needs.
 """
 
-from __future__ import annotations
-
 import contextvars
 import weakref
-from typing import Any, Callable, Generic, TypeVar
-
-T = TypeVar("T")
+from collections.abc import Callable
+from typing import Any
 
 
 class _KeyedRef(weakref.ref):
@@ -48,7 +45,7 @@ class _KeyedRef(weakref.ref):
         return self_obj is other_obj
 
 
-class ContextScoped(Generic[T]):
+class ContextScoped[T]:
     """Data descriptor whose value lives in a :class:`contextvars.ContextVar`.
 
     Instances are keyed by a weak reference inside a single per-attribute

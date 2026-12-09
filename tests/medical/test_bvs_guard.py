@@ -63,7 +63,7 @@ async def test_one_waiter_leaving_does_not_cancel_the_shared_request():
     stayer = asyncio.ensure_future(guard.single_flight("q", work))
     try:
         await leaver
-    except (asyncio.TimeoutError, TimeoutError):
+    except TimeoutError:
         pass
     assert await stayer == "ok"
     assert finished.is_set()
@@ -82,7 +82,7 @@ async def test_last_waiter_leaving_cancels_the_request():
 
     try:
         await asyncio.wait_for(guard.single_flight("q", work), 0.02)
-    except (asyncio.TimeoutError, TimeoutError):
+    except TimeoutError:
         pass
     await asyncio.sleep(0)
     assert cancelled.is_set()

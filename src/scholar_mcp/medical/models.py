@@ -17,7 +17,7 @@ class OpenFDAData:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "OpenFDAData":
+    def from_dict(cls, data: dict[str, Any] | None) -> OpenFDAData:
         if not data or not isinstance(data, dict):
             return cls()
         fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
@@ -45,7 +45,7 @@ class DrugLabel:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "DrugLabel":
+    def from_dict(cls, data: dict[str, Any] | None) -> DrugLabel:
         if not data or not isinstance(data, dict):
             return cls()
         payload = dict(data)
@@ -72,7 +72,7 @@ class RxNormDrug:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "RxNormDrug":
+    def from_dict(cls, data: dict[str, Any] | None) -> RxNormDrug:
         if not data or not isinstance(data, dict):
             return cls(rxcui="", name="")
         fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
@@ -101,7 +101,7 @@ class WHOIndicatorRecord:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "WHOIndicatorRecord":
+    def from_dict(cls, data: dict[str, Any] | None) -> WHOIndicatorRecord:
         if not data or not isinstance(data, dict):
             return cls(indicator_code="", indicator_name="", spatial_dim="")
         fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
@@ -122,7 +122,7 @@ class GuidelineScore:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "GuidelineScore":
+    def from_dict(cls, data: dict[str, Any] | None) -> GuidelineScore:
         if not data or not isinstance(data, dict):
             return cls()
         fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
@@ -146,7 +146,7 @@ class ClinicalGuideline:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "ClinicalGuideline":
+    def from_dict(cls, data: dict[str, Any] | None) -> ClinicalGuideline:
         if not data or not isinstance(data, dict):
             return cls(title="", organization="", year="", url="")
         payload = dict(data)
@@ -172,7 +172,7 @@ class PediatricGuideline:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "PediatricGuideline":
+    def from_dict(cls, data: dict[str, Any] | None) -> PediatricGuideline:
         if not data or not isinstance(data, dict):
             return cls(title="", organization="", url="", source="")
         fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
@@ -203,7 +203,7 @@ class MedicalArticle:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "MedicalArticle":
+    def from_dict(cls, data: dict[str, Any] | None) -> MedicalArticle:
         if not data or not isinstance(data, dict):
             return cls(title="")
         fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
@@ -233,7 +233,7 @@ class WHOGuideline:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "WHOGuideline":
+    def from_dict(cls, data: dict[str, Any] | None) -> WHOGuideline:
         if not data or not isinstance(data, dict):
             return cls(title="", handle="", url="")
         fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
@@ -300,7 +300,7 @@ class BrazilGuideline:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "BrazilGuideline":
+    def from_dict(cls, data: dict[str, Any] | None) -> BrazilGuideline:
         if not data or not isinstance(data, dict):
             return cls()
         fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
