@@ -19,7 +19,7 @@ import logging
 import math
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -87,7 +87,7 @@ class CloudflareSolver:
         *,
         log_url: str,
         deadline: float | None = None,
-        admit: Callable[[float], Awaitable[bool]] | None = None,
+        ready: Callable[[], bool] | None = None,
     ) -> Clearance | None:
         """Solve ``url``'s challenge; None when the solver fails, hangs, prints nothing or is skipped.
 
@@ -95,10 +95,10 @@ class CloudflareSolver:
         plus ``KILL_GRACE_S``, or at ``deadline`` (a ``time.monotonic()`` value)
         when that comes first; a solver still running then is killed. A solve
         that cannot have ``SOLVE_MIN_BUDGET_S`` of that is never launched.
-        ``admit(latest)`` is awaited in the slot, right before launch, and its
-        False skips the solve; ``latest`` is the last moment a launch still
-        leaves the floor. Logs show ``log_url`` in place of ``url``, which may
-        carry a token.
+        ``ready()`` is asked in the slot, right before launch, and its False
+        skips the solve; it must not wait, since the slot is shared by every
+        host. Logs show ``log_url`` in place of ``url``, which may carry a
+        token.
         """
         if urlsplit(url).scheme not in ("http", "https"):
             return None
@@ -111,7 +111,7 @@ class CloudflareSolver:
             logger.info("cf-solve for %s skipped: %.1fs left", log_url, budget)
             return None
         try:
-            ran = await asyncio.wait_for(self._run(url, wait_s, ends, log_url, admit), budget)
+            ran = await asyncio.wait_for(self._run(url, wait_s, ends, log_url, ready), budget)
         except asyncio.TimeoutError:
             logger.info("cf-solve for %s gave no answer within %.1fs and was stopped", log_url, budget)
             return None
@@ -144,12 +144,11 @@ class CloudflareSolver:
         wait_s: float,
         ends: float,
         log_url: str,
-        admit: Callable[[float], Awaitable[bool]] | None,
+        ready: Callable[[], bool] | None,
     ) -> tuple[int, bytes, bytes] | None:
         """One solve in a free slot that ends by ``ends``: (exit status, stdout, stderr), or None when it never ran."""
         async with self._slots:
-            # The launch, not the wait for a slot, is what reaches the host.
-            if admit is not None and not await admit(ends - SOLVE_MIN_BUDGET_S):
+            if ready is not None and not ready():
                 return None
             left = ends - time.monotonic()
             if left < SOLVE_MIN_BUDGET_S:

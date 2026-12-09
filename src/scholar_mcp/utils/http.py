@@ -21,6 +21,7 @@ from scholar_mcp.config import Settings
 from scholar_mcp.utils.cf_solver import (
     CLEARANCE_IMPERSONATE,
     SOLVE_MAX_WAIT_S,
+    SOLVE_MIN_BUDGET_S,
     CloudflareSolver,
     is_cloudflare_challenge,
 )
@@ -1083,15 +1084,25 @@ class AsyncHttpClient:
     ) -> httpx.Response | None:
         """Solve ``url``'s Cloudflare challenge, then request it again with the clearance.
 
-        The solver's own requests reach the host, so its launch takes a limiter
-        turn too, asked for by the solver once it holds a slot.
+        The solver's own requests reach the host, so a solve takes a limiter
+        turn before it queues for a solver slot, and launches only if no
+        sibling has throttled or short-circuited the host since. The turn is
+        not taken inside the slot: a wait on one host would idle a slot every
+        host shares.
         """
+        latest = None if deadline is None else deadline - SOLVE_MIN_BUDGET_S
+        if not await self._take_turn(url, limiter, latest, log_url, "solving its challenge"):
+            return None
+        host_key = _host_key(urllib.parse.urlparse(url).hostname)
 
-        async def admit(latest: float) -> bool:
-            return await self._take_turn(url, limiter, latest, log_url, "solving its challenge")
+        def ready() -> bool:
+            if limiter.throttled_until <= time.monotonic() and self._rate_limited_status(host_key) is None:
+                return True
+            logger.info("HTTP GET %s: not solving its challenge: its host was throttled while it queued", log_url)
+            return False
 
         clearance = await solver.clearance(
-            url, SOLVE_MAX_WAIT_S, log_url=log_url, deadline=deadline, admit=admit
+            url, SOLVE_MAX_WAIT_S, log_url=log_url, deadline=deadline, ready=ready
         )
         if clearance is None:
             return None

@@ -175,7 +175,7 @@ async def test_clearance_not_launched_without_min_budget(tmp_path):
     assert not ran.exists()
 
 
-async def test_admit_is_asked_once_a_slot_frees_and_can_refuse_the_launch(tmp_path):
+async def test_ready_is_asked_once_a_slot_frees_and_can_skip_the_launch(tmp_path):
     launches = tmp_path / "launches"
     solver = _solver(
         tmp_path,
@@ -192,18 +192,16 @@ async def test_admit_is_asked_once_a_slot_frees_and_can_refuse_the_launch(tmp_pa
         await asyncio.sleep(0.05)
     asked = []
 
-    async def refuse(latest):
-        asked.append((time.monotonic(), latest))
+    def not_ready():
+        asked.append(time.monotonic())
         return False
 
     started = time.monotonic()
-    deadline = started + 10
-    assert await solver.clearance(URL, wait_s=20, log_url=URL, deadline=deadline, admit=refuse) is None
+    assert await solver.clearance(URL, wait_s=20, log_url=URL, ready=not_ready) is None
     await holder
 
-    ((asked_at, latest),) = asked
+    (asked_at,) = asked
     assert asked_at - started >= 0.4
-    assert latest <= deadline - cf_solver.SOLVE_MIN_BUDGET_S
     assert launches.read_text() == "x"
 
 

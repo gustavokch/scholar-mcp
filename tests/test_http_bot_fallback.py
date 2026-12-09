@@ -4,7 +4,6 @@ The identities are faked at ``scholar_mcp.utils.http.fetch_as``; the httpx
 ladder in front of them is served by respx.
 """
 
-import math
 import time
 
 import httpx
@@ -154,7 +153,7 @@ CLEARANCE = Clearance("UA-1", (("cookie", "cf_clearance=abc"), ("accept", "*/*")
 
 
 class FakeSolver:
-    """Plays CloudflareSolver, asking ``admit`` for the host's turn where the real one launches."""
+    """Plays CloudflareSolver, asking ``ready`` where the real one launches."""
 
     def __init__(self, clearance, before_launch=None):
         self.result = clearance
@@ -162,11 +161,11 @@ class FakeSolver:
         self.calls = []
         self.launched = 0
 
-    async def clearance(self, url, wait_s, *, log_url, deadline=None, admit=None):
+    async def clearance(self, url, wait_s, *, log_url, deadline=None, ready=None):
         self.calls.append((url, wait_s))
         if self.before_launch is not None:
             self.before_launch()
-        if admit is not None and not await admit(math.inf):
+        if ready is not None and not ready():
             return None
         self.launched += 1
         return self.result
@@ -281,14 +280,21 @@ async def test_identities_skipped_when_a_sibling_short_circuits_the_host(client,
     assert client.last_failure.status == 403
 
 
+@pytest.mark.parametrize(
+    "sibling_answer",
+    [
+        lambda client: client._mark_rate_limited("publisher.example", 600.0, 429),
+        lambda client: client._limiter_for_url(URL).throttle(5.0),
+    ],
+    ids=["short-circuit", "throttle"],
+)
 @respx.mock
-async def test_solver_not_launched_once_a_sibling_short_circuits_the_host(client, identities):
+async def test_solver_not_launched_once_a_sibling_holds_the_host_back(
+    client, identities, sibling_answer
+):
     respx.get(URL).mock(return_value=CF_PAGE)
     fake = identities(default=CF_PAGE, **{"cf-clearance": _pdf()})
-    client.cf_solver = solver = FakeSolver(
-        CLEARANCE,
-        before_launch=lambda: client._mark_rate_limited("publisher.example", 600.0, 429),
-    )
+    client.cf_solver = solver = FakeSolver(CLEARANCE, before_launch=lambda: sibling_answer(client))
 
     assert await client.get(URL, bot_fallback=True) is None
 
